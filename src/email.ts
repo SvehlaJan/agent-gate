@@ -296,7 +296,7 @@ export async function handleEmail(
     }
 
     // Release headerResult before buffering/parsing so rawPrefix is not double-pinned.
-    const rawPrefix = headerResult.rawPrefix;
+    let rawPrefix: Uint8Array | null = headerResult.rawPrefix;
     headerResult = null;
     postAuth = true;
 
@@ -325,6 +325,7 @@ export async function handleEmail(
     // Step 4: Buffer remainder enforcing actual byte ceiling, parse, and release raw buffer.
     const chunks: Uint8Array[] = [rawPrefix];
     let totalBytes = rawPrefix.byteLength;
+    rawPrefix = null;
     latestSizes = { rawSize: totalBytes, headerBytes: headerBytesLen };
     if (totalBytes > config.maxRawEmailBytes) {
       await cancelActiveReader();
@@ -527,10 +528,10 @@ export async function handleEmail(
           part: `att:${i}`,
         });
         const { iv, ciphertext } = await sealBytes(inboxKey, att.bytes!, aad);
+        att.bytes = null;
         await blobStore.put(att.blobKey, ciphertext);
         uploadedKeys.push(att.blobKey);
         descriptors[i].iv = toBase64Url(iv);
-        att.bytes = null;
       } catch {
         att.bytes = null;
         const blobMs = Date.now() - blobStart;
