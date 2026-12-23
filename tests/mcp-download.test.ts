@@ -430,12 +430,11 @@ describe("MCP transport, auth, and protocol", () => {
     const vaultReq = await callTool("vault_request", { reason: "need tax receipt" });
     expect(vaultReq.rpc.result?.isError).toBe(true);
     expect(vaultReq.payload.traceId).toMatch(/^[0-9a-f]{8}$/);
-    expect(String(vaultReq.payload.error)).toMatch(/phase 1|phase 2/i);
+    expect(String(vaultReq.payload.error)).toMatch(/not configured/i);
 
-    const vaultRes = await callTool("vault_result", { request_id: "abc" });
-    expect(vaultRes.rpc.result?.isError).toBe(true);
-    expect(vaultRes.payload.traceId).toMatch(/^[0-9a-f]{8}$/);
-    expect(String(vaultRes.payload.error)).toMatch(/phase 1|phase 2/i);
+    const vaultRes = await callTool("vault_result", { request_id: "abc", wait_seconds: 0 });
+    expect(vaultRes.rpc.result?.isError).toBeUndefined();
+    expect(vaultRes.payload).toEqual({ status: "not_found" });
 
     const unknown = await callTool("does_not_exist", {});
     expect(unknown.rpc.result?.isError).toBe(true);

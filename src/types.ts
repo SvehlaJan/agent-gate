@@ -99,6 +99,35 @@ export interface SealedBodyEnvelope {
   body: SealedPayload;
 }
 
+export interface KdfParams {
+  v: 1;
+  alg: "PBKDF2-SHA256";
+  salt: string;
+  iterations: number;
+}
+
+export interface WrappedPrivateKeyEnvelope {
+  v: 1;
+  alg: "A256GCM";
+  format: "pkcs8";
+  iv: string;
+  wrappedKey: string;
+}
+
+export type SetupValidationResult =
+  | {
+      ok: true;
+      publicKeyJwk: JsonWebKey;
+      kdfParams: KdfParams;
+      wrappedPrivateKey: WrappedPrivateKeyEnvelope;
+      authKeyBytes: Uint8Array;
+    }
+  | {
+      ok: false;
+      errorCode: string;
+      message: string;
+    };
+
 export interface DownloadTokenMeta {
   agentId: string;
   collection: Collection;
@@ -210,3 +239,66 @@ export interface DownloadableAttachment {
   expires_in_seconds: number;
   single_use: true;
 }
+
+export interface ApproveItemSummary {
+  id: string;
+  tags: string[];
+  created_at: number;
+  wrappedKey: string;
+  summary: SealedPayload;
+}
+
+export type ApproveContextResult =
+  | {
+      status: "ok";
+      requestId: string;
+      agentId: string;
+      reason: string;
+      tags: string[];
+      createdAt: number;
+      items: ApproveItemSummary[];
+      next_before: string | null;
+    }
+  | { status: "not_found" }
+  | { status: "gone" };
+
+export interface VaultBodyPreview {
+  wrappedKey: string;
+  body: SealedPayload;
+}
+
+export interface SubmitDecisionInput {
+  requestId: string;
+  decision: "approve" | "deny";
+  items?: Array<{ id: string; itemKey: string }>;
+  nowMs?: number;
+}
+
+export type SubmitDecisionResult =
+  | { ok: true; decision: "approved"; itemCount: number }
+  | { ok: true; decision: "denied" }
+  | { ok: false; status: number; errorCode: string; message: string };
+
+export interface VaultReleaseDoItem {
+  id: string;
+  created_at: number;
+  tags: string[];
+  content: {
+    headers: ItemHeaders;
+    forwarded_from: string | null;
+    text: string | null;
+    html: string | null;
+  };
+  has_html: boolean;
+  inline_candidates: InlineCandidateAttachment[];
+  downloadable_attachments: DownloadableAttachment[];
+  itemKeyB64Url: string | null;
+}
+
+export type VaultClaimResult =
+  | { status: "approved"; items: VaultReleaseDoItem[] }
+  | { status: "denied" }
+  | { status: "pending"; request_id: string; expires_in_seconds: number }
+  | { status: "expired" }
+  | { status: "not_found" }
+  | { status: "disabled" };

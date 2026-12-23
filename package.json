@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "wrangler dev",
     "test": "vitest run",
+    "test:node": "node --test tests/node/*.test.mjs",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

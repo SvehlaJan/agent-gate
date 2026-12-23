@@ -1,4 +1,12 @@
-import type { Collection, SealedBodyEnvelope } from "./types";
+import { LIMITS } from "./config";
+import type {
+  Collection,
+  KdfParams,
+  SealedBodyEnvelope,
+  SealedSummaryEnvelope,
+  SetupValidationResult,
+  WrappedPrivateKeyEnvelope,
+} from "./types";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -6,6 +14,11 @@ const decoder = new TextDecoder();
 const BASE64URL_RE = /^[A-Za-z0-9_-]*$/;
 const IV_BYTES = 12;
 const B64_CHUNK_BYTES = 0x8000;
+const PRIVATE_JWK_FIELDS = ["d", "p", "q", "dp", "dq", "qi", "oth"] as const;
+
+export const VAULT_PRIVATE_KEY_AAD = encoder.encode(
+  "v=1|alg=A256GCM|purpose=vault-private-key",
+);
 
 function bytesToHex(bytes: Uint8Array): string {
   let hex = "";
@@ -233,4 +246,463 @@ export async function openInboxBody(
   });
   const pt = await openBytes(key, iv, ct, aad);
   return decoder.decode(pt);
+}
+
+export async function sha256Base64Url(
+  input: string | Uint8Array,
+): Promise<string> {
+  const buf = typeof input === "string" ? encoder.encode(input) : input;
+  const digest = await crypto.subtle.digest("SHA-256", buf);
+  return toBase64Url(new Uint8Array(digest));
+}
+
+export async function sealVaultSummary(
+  itemKey: CryptoKey,
+  itemId: string,
+  wrappedKeyB64Url: string,
+  summaryJson: string,
+): Promise<SealedSummaryEnvelope> {
+  const aad = buildAad({
+    alg: "RSA-OAEP-256+A256GCM",
+    id: itemId,
+    collection: "vault",
+    part: "summary",
+  });
+  const { iv, ciphertext } = await sealBytes(
+    itemKey,
+    encoder.encode(summaryJson),
+    aad,
+  );
+  return {
+    v: 1,
+    alg: "RSA-OAEP-256+A256GCM",
+    wrappedKey: wrappedKeyB64Url,
+    summary: {
+      iv: toBase64Url(iv),
+      ct: toBase64Url(ciphertext),
+    },
+  };
+}
+
+export async function openVaultSummary(
+  itemKey: CryptoKey,
+  itemId: string,
+  envelope: SealedSummaryEnvelope,
+): Promise<string> {
+  if (!envelope || envelope.v !== 1) {
+    throw new Error("Unsupported envelope version");
+  }
+  if (envelope.alg !== "RSA-OAEP-256+A256GCM") {
+    throw new Error("Unsupported envelope algorithm for vault summary");
+  }
+  if (
+    !envelope.summary ||
+    typeof envelope.summary.iv !== "string" ||
+    typeof envelope.summary.ct !== "string"
+  ) {
+    throw new Error("Malformed sealed summary envelope");
+  }
+  const iv = fromBase64Url(envelope.summary.iv);
+  if (iv.byteLength !== IV_BYTES) {
+    throw new Error(`AES-GCM IV must be exactly ${IV_BYTES} bytes`);
+  }
+  const ct = fromBase64Url(envelope.summary.ct);
+  const aad = buildAad({
+    alg: "RSA-OAEP-256+A256GCM",
+    id: itemId,
+    collection: "vault",
+    part: "summary",
+  });
+  const pt = await openBytes(itemKey, iv, ct, aad);
+  return decoder.decode(pt);
+}
+
+export async function sealVaultBody(
+  itemKey: CryptoKey,
+  itemId: string,
+  contentJson: string,
+): Promise<SealedBodyEnvelope> {
+  const aad = buildAad({
+    alg: "RSA-OAEP-256+A256GCM",
+    id: itemId,
+    collection: "vault",
+    part: "body",
+  });
+  const { iv, ciphertext } = await sealBytes(
+    itemKey,
+    encoder.encode(contentJson),
+    aad,
+  );
+  return {
+    v: 1,
+    alg: "RSA-OAEP-256+A256GCM",
+    body: {
+      iv: toBase64Url(iv),
+      ct: toBase64Url(ciphertext),
+    },
+  };
+}
+
+export async function openVaultBody(
+  itemKey: CryptoKey,
+  itemId: string,
+  envelope: SealedBodyEnvelope,
+): Promise<string> {
+  if (!envelope || envelope.v !== 1) {
+    throw new Error("Unsupported envelope version");
+  }
+  if (envelope.alg !== "RSA-OAEP-256+A256GCM") {
+    throw new Error("Unsupported envelope algorithm for vault body");
+  }
+  if (
+    !envelope.body ||
+    typeof envelope.body.iv !== "string" ||
+    typeof envelope.body.ct !== "string"
+  ) {
+    throw new Error("Malformed sealed body envelope");
+  }
+  const iv = fromBase64Url(envelope.body.iv);
+  if (iv.byteLength !== IV_BYTES) {
+    throw new Error(`AES-GCM IV must be exactly ${IV_BYTES} bytes`);
+  }
+  const ct = fromBase64Url(envelope.body.ct);
+  const aad = buildAad({
+    alg: "RSA-OAEP-256+A256GCM",
+    id: itemId,
+    collection: "vault",
+    part: "body",
+  });
+  const pt = await openBytes(itemKey, iv, ct, aad);
+  return decoder.decode(pt);
+}
+
+export async function importVaultPublicKey(jwk: JsonWebKey): Promise<CryptoKey> {
+  const cleanJwk: JsonWebKey = {
+    kty: "RSA",
+    alg: "RSA-OAEP-256",
+    n: jwk.n,
+    e: jwk.e,
+    ext: false,
+    key_ops: ["encrypt"],
+  };
+  return crypto.subtle.importKey(
+    "jwk",
+    cleanJwk,
+    { name: "RSA-OAEP", hash: "SHA-256" },
+    false,
+    ["encrypt"],
+  );
+}
+
+export async function wrapItemKey(
+  publicKey: CryptoKey,
+  rawItemKey32: Uint8Array,
+): Promise<string> {
+  if (rawItemKey32.byteLength !== 32) {
+    throw new Error("Item key must be exactly 32 bytes");
+  }
+  const wrapped = await crypto.subtle.encrypt(
+    { name: "RSA-OAEP" },
+    publicKey,
+    rawItemKey32,
+  );
+  return toBase64Url(new Uint8Array(wrapped));
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Strict server-side validation for POST /api/setup (docs/ARCHITECTURE.md §5.2).
+ */
+export async function validateSetupPayload(
+  raw: unknown,
+): Promise<SetupValidationResult> {
+  if (!isPlainRecord(raw)) {
+    return { ok: false, errorCode: "invalid_payload", message: "Expected JSON object" };
+  }
+
+  // 1. public_key_jwk
+  const jwk = raw.public_key_jwk;
+  if (!isPlainRecord(jwk)) {
+    return { ok: false, errorCode: "jwk_bad_kty", message: "public_key_jwk must be an object" };
+  }
+  for (const field of PRIVATE_JWK_FIELDS) {
+    if (field in jwk && jwk[field] !== undefined) {
+      return {
+        ok: false,
+        errorCode: "jwk_private_field",
+        message: "public_key_jwk must not contain private key fields",
+      };
+    }
+  }
+  if (jwk.kty !== "RSA") {
+    return { ok: false, errorCode: "jwk_bad_kty", message: "public_key_jwk.kty must be RSA" };
+  }
+  if (jwk.alg !== "RSA-OAEP-256") {
+    return {
+      ok: false,
+      errorCode: "jwk_bad_alg",
+      message: "public_key_jwk.alg must be RSA-OAEP-256",
+    };
+  }
+  if (typeof jwk.n !== "string" || typeof jwk.e !== "string") {
+    return {
+      ok: false,
+      errorCode: "jwk_bad_modulus",
+      message: "public_key_jwk must include string n and e",
+    };
+  }
+  let nBytes: Uint8Array;
+  try {
+    nBytes = fromBase64Url(jwk.n);
+  } catch {
+    return {
+      ok: false,
+      errorCode: "jwk_bad_modulus",
+      message: "public_key_jwk.n is not valid base64url",
+    };
+  }
+  if (nBytes.byteLength !== 256 || (nBytes[0] & 0x80) === 0) {
+    return {
+      ok: false,
+      errorCode: "jwk_bad_modulus",
+      message: "public_key_jwk must be a 2048-bit RSA key",
+    };
+  }
+  let eBytes: Uint8Array;
+  try {
+    eBytes = fromBase64Url(jwk.e);
+  } catch {
+    return {
+      ok: false,
+      errorCode: "jwk_bad_exponent",
+      message: "public_key_jwk.e is not valid base64url",
+    };
+  }
+  if (eBytes.byteLength === 0) {
+    return {
+      ok: false,
+      errorCode: "jwk_bad_exponent",
+      message: "public_key_jwk.e must be non-empty",
+    };
+  }
+  if (jwk.key_ops !== undefined) {
+    if (
+      !Array.isArray(jwk.key_ops) ||
+      jwk.key_ops.some((op) => op !== "encrypt")
+    ) {
+      return {
+        ok: false,
+        errorCode: "jwk_bad_key_ops",
+        message: "public_key_jwk.key_ops must contain only 'encrypt'",
+      };
+    }
+  }
+  const cleanPublicKeyJwk: JsonWebKey = {
+    kty: "RSA",
+    alg: "RSA-OAEP-256",
+    n: jwk.n,
+    e: jwk.e,
+  };
+  try {
+    await importVaultPublicKey(cleanPublicKeyJwk);
+  } catch {
+    return {
+      ok: false,
+      errorCode: "jwk_import_failed",
+      message: "public_key_jwk could not be imported as RSA-OAEP-256",
+    };
+  }
+
+  // 2. kdf_params_json
+  const kdf = raw.kdf_params_json;
+  if (!isPlainRecord(kdf) || kdf.v !== 1 || kdf.alg !== "PBKDF2-SHA256") {
+    return {
+      ok: false,
+      errorCode: "kdf_bad_params",
+      message: "kdf_params_json must specify v: 1 and alg: 'PBKDF2-SHA256'",
+    };
+  }
+  if (
+    typeof kdf.iterations !== "number" ||
+    !Number.isSafeInteger(kdf.iterations) ||
+    kdf.iterations < LIMITS.PBKDF2_ITERATIONS
+  ) {
+    return {
+      ok: false,
+      errorCode: "kdf_bad_iterations",
+      message: `kdf_params_json.iterations must be an integer >= ${LIMITS.PBKDF2_ITERATIONS}`,
+    };
+  }
+  if (typeof kdf.salt !== "string") {
+    return {
+      ok: false,
+      errorCode: "kdf_bad_salt",
+      message: "kdf_params_json.salt must be a base64url string",
+    };
+  }
+  let saltBytes: Uint8Array;
+  try {
+    saltBytes = fromBase64Url(kdf.salt);
+  } catch {
+    return {
+      ok: false,
+      errorCode: "kdf_bad_salt",
+      message: "kdf_params_json.salt is not valid base64url",
+    };
+  }
+  if (saltBytes.byteLength < 16) {
+    return {
+      ok: false,
+      errorCode: "kdf_bad_salt",
+      message: "kdf_params_json.salt must decode to at least 16 bytes",
+    };
+  }
+  const cleanKdfParams: KdfParams = {
+    v: 1,
+    alg: "PBKDF2-SHA256",
+    salt: kdf.salt,
+    iterations: kdf.iterations,
+  };
+
+  // 3. authKey
+  if (typeof raw.authKey !== "string") {
+    return {
+      ok: false,
+      errorCode: "invalid_auth_key",
+      message: "authKey must be a base64url string",
+    };
+  }
+  let authKeyBytes: Uint8Array;
+  try {
+    authKeyBytes = fromBase64Url(raw.authKey);
+  } catch {
+    return {
+      ok: false,
+      errorCode: "invalid_auth_key",
+      message: "authKey is not valid base64url",
+    };
+  }
+  if (authKeyBytes.byteLength !== 32) {
+    return {
+      ok: false,
+      errorCode: "invalid_auth_key",
+      message: "authKey must decode to exactly 32 bytes",
+    };
+  }
+
+  // 4. wrapped_private_key_json
+  const wrapped = raw.wrapped_private_key_json;
+  if (
+    !isPlainRecord(wrapped) ||
+    wrapped.v !== 1 ||
+    wrapped.alg !== "A256GCM" ||
+    wrapped.format !== "pkcs8" ||
+    typeof wrapped.iv !== "string" ||
+    typeof wrapped.wrappedKey !== "string"
+  ) {
+    return {
+      ok: false,
+      errorCode: "invalid_wrapped_key",
+      message: "wrapped_private_key_json must be a v1 A256GCM pkcs8 envelope",
+    };
+  }
+  let wrappedIv: Uint8Array;
+  let wrappedKeyBytes: Uint8Array;
+  try {
+    wrappedIv = fromBase64Url(wrapped.iv);
+    wrappedKeyBytes = fromBase64Url(wrapped.wrappedKey);
+  } catch {
+    return {
+      ok: false,
+      errorCode: "invalid_wrapped_key",
+      message: "wrapped_private_key_json contains invalid base64url",
+    };
+  }
+  if (wrappedIv.byteLength !== IV_BYTES || wrappedKeyBytes.byteLength < 32) {
+    return {
+      ok: false,
+      errorCode: "invalid_wrapped_key",
+      message: "wrapped_private_key_json iv or wrappedKey length is invalid",
+    };
+  }
+  const cleanWrappedPrivateKey: WrappedPrivateKeyEnvelope = {
+    v: 1,
+    alg: "A256GCM",
+    format: "pkcs8",
+    iv: wrapped.iv,
+    wrappedKey: wrapped.wrappedKey,
+  };
+
+  return {
+    ok: true,
+    publicKeyJwk: cleanPublicKeyJwk,
+    kdfParams: cleanKdfParams,
+    wrappedPrivateKey: cleanWrappedPrivateKey,
+    authKeyBytes,
+  };
+}
+
+async function hmacSha256Raw(
+  secret: string,
+  message: string,
+): Promise<Uint8Array> {
+  const key = await crypto.subtle.importKey(
+    "raw",
+    encoder.encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const sig = await crypto.subtle.sign("HMAC", key, encoder.encode(message));
+  return new Uint8Array(sig);
+}
+
+export async function signSessionToken(
+  secret: string,
+  expMs: number,
+): Promise<string> {
+  if (!Number.isSafeInteger(expMs) || expMs <= 0) {
+    throw new RangeError("Session expiry must be a positive safe integer");
+  }
+  const mac = await hmacSha256Raw(secret, `session:${expMs}`);
+  return `${toBase64Url(encoder.encode(String(expMs)))}.${toBase64Url(mac)}`;
+}
+
+const fatalUtf8 = new TextDecoder("utf-8", { fatal: true });
+
+export async function verifySessionToken(
+  secret: string,
+  token: string,
+  nowMs: number = Date.now(),
+): Promise<{ ok: true; expMs: number } | { ok: false }> {
+  if (typeof token !== "string") return { ok: false };
+  const parts = token.split(".");
+  if (parts.length !== 2 || !parts[0] || !parts[1]) return { ok: false };
+
+  let expStr: string;
+  let providedMac: Uint8Array;
+  try {
+    const expBytes = fromBase64Url(parts[0]);
+    expStr = fatalUtf8.decode(expBytes);
+    providedMac = fromBase64Url(parts[1]);
+  } catch {
+    return { ok: false };
+  }
+
+  if (!/^\d+$/.test(expStr) || providedMac.byteLength !== 32) {
+    return { ok: false };
+  }
+  const expMs = Number(expStr);
+  if (!Number.isSafeInteger(expMs) || expMs <= nowMs) {
+    return { ok: false };
+  }
+
+  const expectedMac = await hmacSha256Raw(secret, `session:${expMs}`);
+  const ok = await sha256TimingSafeEqual(providedMac, expectedMac);
+  if (!ok) return { ok: false };
+
+  return { ok: true, expMs };
 }

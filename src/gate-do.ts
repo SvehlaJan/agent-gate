@@ -1,9 +1,17 @@
 import { DurableObject } from "cloudflare:workers";
 import { LIMITS, parseConfig } from "./config";
-import { importAesKey, openInboxBody, toBase64Url } from "./crypto";
+import {
+  fromBase64Url,
+  importAesKey,
+  openInboxBody,
+  openVaultBody,
+  toBase64Url,
+} from "./crypto";
 import { isInlineTextAttachment } from "./ingest/forward";
 import type {
   AppConfig,
+  ApproveContextResult,
+  ApproveItemSummary,
   DownloadableAttachment,
   DownloadTokenMeta,
   Env,
@@ -14,19 +22,77 @@ import type {
   InboxReadDoResult,
   InlineCandidateAttachment,
   ItemContent,
+  ItemHeaders,
   ItemMetadata,
+  KdfParams,
   MintDownloadTokenInput,
   PublicDownloadMeta,
   PutItemInput,
   SealedBodyEnvelope,
+  SealedSummaryEnvelope,
+  SubmitDecisionInput,
+  SubmitDecisionResult,
   TagsListResult,
+  VaultBodyPreview,
+  VaultClaimResult,
+  VaultReleaseDoItem,
+  WrappedPrivateKeyEnvelope,
 } from "./types";
 
 const encoder = new TextEncoder();
 const HTML_STUB_MIN_TRIMMED_CHARS = 200;
+const HOUR_MS = 60 * 60 * 1000;
 
 interface DownloadTokenEntry extends DownloadTokenMeta {
   cancelKeepalive: () => void;
+}
+
+interface ReleaseItemEntry {
+  id: string;
+  created_at: number;
+  tags: string[];
+  headers: ItemHeaders;
+  forwarded_from: string | null;
+  text: string | null;
+  html: string | null;
+  inline_candidates: InlineCandidateAttachment[];
+  pending_downloads: InlineCandidateAttachment[];
+  itemKeyRaw: Uint8Array;
+}
+
+interface ReleaseEntry {
+  agentId: string;
+  items: ReleaseItemEntry[];
+  mintedDownloadUrls: Map<string, DownloadableAttachment[]>;
+  expiresAt: number;
+  firstReadAt: number | null;
+  cancelKeepalive: () => void;
+}
+
+interface AccessRequestRow extends Record<string, SqlStorageValue> {
+  request_id: string;
+  agent_id: string;
+  reason: string;
+  tags_json: string;
+  include_html: number;
+  status: string;
+  created_at: number;
+  expires_at: number;
+}
+
+interface VaultSummaryRow extends Record<string, SqlStorageValue> {
+  id: string;
+  created_at: number;
+  tags_json: string;
+  summary_json: string | null;
+}
+
+interface VaultBodyRow extends Record<string, SqlStorageValue> {
+  id: string;
+  created_at: number;
+  tags_json: string;
+  summary_json: string | null;
+  body_json: string;
 }
 
 interface ItemRow extends Record<string, SqlStorageValue> {
@@ -66,6 +132,16 @@ function isDuplicateMessageIdError(err: unknown): boolean {
 export class GateDO extends DurableObject<Env> {
   private readonly downloadTokens = new Map<string, DownloadTokenEntry>();
   private readonly errorAlertLastSent = new Map<string, number>();
+  private readonly authFailures = new Map<
+    string,
+    { count: number; windowStart: number }
+  >();
+  private readonly releases = new Map<string, ReleaseEntry>();
+  private readonly waiters = new Map<
+    string,
+    Set<(reason?: "disabled") => void>
+  >();
+  private readonly requestCreations = new Map<string, number[]>();
   private cachedConfig: AppConfig | null = null;
   private cachedInboxKey: CryptoKey | null = null;
 
@@ -143,6 +219,125 @@ export class GateDO extends DurableObject<Env> {
         entry.cancelKeepalive();
       }
     }
+
+    for (const [bucket, entry] of this.authFailures) {
+      if (nowMs - entry.windowStart >= LIMITS.AUTH_FAILURE_WINDOW_MS) {
+        this.authFailures.delete(bucket);
+      }
+    }
+
+    for (const [requestId, entry] of this.releases) {
+      if (entry.expiresAt <= nowMs) {
+        this.disposeRelease(requestId, entry);
+        this.ctx.storage.sql.exec(
+          "DELETE FROM access_requests WHERE request_id = ?",
+          requestId,
+        );
+      }
+    }
+
+    const hourCutoff = nowMs - HOUR_MS;
+    for (const [agentId, timestamps] of this.requestCreations) {
+      const kept = timestamps.filter((t) => t > hourCutoff);
+      if (kept.length === 0) {
+        this.requestCreations.delete(agentId);
+      } else if (kept.length !== timestamps.length) {
+        this.requestCreations.set(agentId, kept);
+      }
+    }
+  }
+
+  private disposeRelease(requestId: string, entry: ReleaseEntry): void {
+    this.releases.delete(requestId);
+    for (const item of entry.items) {
+      item.itemKeyRaw.fill(0);
+    }
+    entry.cancelKeepalive();
+  }
+
+  private wipeReleases(): void {
+    const entries = [...this.releases.entries()];
+    this.releases.clear();
+    for (const [, entry] of entries) {
+      for (const item of entry.items) {
+        item.itemKeyRaw.fill(0);
+      }
+      entry.cancelKeepalive();
+    }
+  }
+
+  private wakeWaiters(requestId: string, reason?: "disabled"): void {
+    const set = this.waiters.get(requestId);
+    if (!set) return;
+    this.waiters.delete(requestId);
+    for (const notify of set) {
+      notify(reason);
+    }
+  }
+
+  private wakeAllWaiters(reason?: "disabled"): void {
+    const allSets = [...this.waiters.values()];
+    this.waiters.clear();
+    for (const set of allSets) {
+      for (const notify of set) {
+        notify(reason);
+      }
+    }
+  }
+
+  private scheduleReleaseKeepalive(
+    requestId: string,
+    ttlMs: number,
+  ): () => void {
+    const effectiveTtlMs = Math.max(0, ttlMs);
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let resolveKeepalive!: () => void;
+    const keepalive = new Promise<void>((resolve) => {
+      resolveKeepalive = resolve;
+    });
+
+    const cancelKeepalive = () => {
+      if (cancelled) return;
+      cancelled = true;
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      resolveKeepalive();
+    };
+
+    timer = setTimeout(() => {
+      const current = this.releases.get(requestId);
+      if (current && current.cancelKeepalive === cancelKeepalive) {
+        this.releases.delete(requestId);
+        for (const item of current.items) {
+          item.itemKeyRaw.fill(0);
+        }
+        this.ctx.storage.sql.exec(
+          "DELETE FROM access_requests WHERE request_id = ? AND status = 'approved'",
+          requestId,
+        );
+      }
+      cancelKeepalive();
+    }, effectiveTtlMs);
+
+    this.ctx.waitUntil(keepalive);
+    return cancelKeepalive;
+  }
+
+  private getConfigValueSync(key: string): string | null {
+    const rows = this.ctx.storage.sql
+      .exec<{ value: string }>(
+        "SELECT value FROM config WHERE key = ? LIMIT 1",
+        key,
+      )
+      .toArray();
+    return rows.length === 0 ? null : rows[0].value;
+  }
+
+  private isSetupCompletedSync(): boolean {
+    return this.getConfigValueSync("setup_completed") === "true";
   }
 
   private isAgentsEnabledSync(): boolean {
@@ -287,6 +482,8 @@ export class GateDO extends DurableObject<Env> {
     );
     if (!enabled) {
       this.wipeDownloadTokens();
+      this.wipeReleases();
+      this.wakeAllWaiters("disabled");
     }
   }
 
@@ -657,5 +854,898 @@ export class GateDO extends DurableObject<Env> {
 
     this.errorAlertLastSent.set(errorKey, nowMs);
     return true;
+  }
+
+  async isSetupCompleted(): Promise<boolean> {
+    this.cleanup();
+    return this.isSetupCompletedSync();
+  }
+
+  async getVaultPublicKeyJwk(): Promise<JsonWebKey | null> {
+    this.cleanup();
+    if (!this.isSetupCompletedSync()) return null;
+    const raw = this.getConfigValueSync("public_key_jwk");
+    return raw ? (JSON.parse(raw) as JsonWebKey) : null;
+  }
+
+  async getKdfParams(): Promise<KdfParams | null> {
+    this.cleanup();
+    if (!this.isSetupCompletedSync()) return null;
+    const raw = this.getConfigValueSync("kdf_params_json");
+    return raw ? (JSON.parse(raw) as KdfParams) : null;
+  }
+
+  async getAuthConfig(): Promise<{
+    authKeyHash: string;
+    wrappedPrivateKey: WrappedPrivateKeyEnvelope;
+  } | null> {
+    this.cleanup();
+    if (!this.isSetupCompletedSync()) return null;
+    const authKeyHash = this.getConfigValueSync("auth_key_hash");
+    const rawWrapped = this.getConfigValueSync("wrapped_private_key_json");
+    if (!authKeyHash || !rawWrapped) return null;
+    return {
+      authKeyHash,
+      wrappedPrivateKey: JSON.parse(rawWrapped) as WrappedPrivateKeyEnvelope,
+    };
+  }
+
+  async completeSetup(input: {
+    publicKeyJwk: JsonWebKey;
+    kdfParams: KdfParams;
+    authKeyHash: string;
+    wrappedPrivateKey: WrappedPrivateKeyEnvelope;
+  }): Promise<{ ok: true } | { ok: false; errorCode: "already_setup" }> {
+    this.cleanup();
+    let alreadySetup = false;
+    this.ctx.storage.transactionSync(() => {
+      if (this.isSetupCompletedSync()) {
+        alreadySetup = true;
+        return;
+      }
+      const upsert = (key: string, value: string) => {
+        this.ctx.storage.sql.exec(
+          `INSERT INTO config (key, value) VALUES (?, ?)
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+          key,
+          value,
+        );
+      };
+      upsert("public_key_jwk", JSON.stringify(input.publicKeyJwk));
+      upsert("kdf_params_json", JSON.stringify(input.kdfParams));
+      upsert("auth_key_hash", input.authKeyHash);
+      upsert(
+        "wrapped_private_key_json",
+        JSON.stringify(input.wrappedPrivateKey),
+      );
+      upsert("setup_completed", "true");
+    });
+    if (alreadySetup) {
+      return { ok: false, errorCode: "already_setup" };
+    }
+    return { ok: true };
+  }
+
+  async isAuthRateLimited(
+    ipBucket: string,
+    nowMs: number = Date.now(),
+  ): Promise<boolean> {
+    this.cleanup(nowMs);
+    const entry = this.authFailures.get(ipBucket);
+    if (!entry) return false;
+    if (nowMs - entry.windowStart >= LIMITS.AUTH_FAILURE_WINDOW_MS) {
+      this.authFailures.delete(ipBucket);
+      return false;
+    }
+    return entry.count >= LIMITS.AUTH_FAILURE_LIMIT;
+  }
+
+  async recordAuthFailure(
+    ipBucket: string,
+    nowMs: number = Date.now(),
+  ): Promise<{ count: number; locked: boolean }> {
+    this.cleanup(nowMs);
+    const existing = this.authFailures.get(ipBucket);
+    if (
+      existing &&
+      nowMs - existing.windowStart < LIMITS.AUTH_FAILURE_WINDOW_MS
+    ) {
+      const next = {
+        count: existing.count + 1,
+        windowStart: existing.windowStart,
+      };
+      // Refresh insertion order for LRU eviction.
+      this.authFailures.delete(ipBucket);
+      this.authFailures.set(ipBucket, next);
+      return {
+        count: next.count,
+        locked: next.count >= LIMITS.AUTH_FAILURE_LIMIT,
+      };
+    }
+
+    if (this.authFailures.size >= LIMITS.AUTH_FAILURE_MAX_BUCKETS) {
+      for (const [k, v] of this.authFailures) {
+        if (nowMs - v.windowStart >= LIMITS.AUTH_FAILURE_WINDOW_MS) {
+          this.authFailures.delete(k);
+        }
+      }
+      if (this.authFailures.size >= LIMITS.AUTH_FAILURE_MAX_BUCKETS) {
+        const oldestKey = this.authFailures.keys().next().value;
+        if (oldestKey !== undefined) {
+          this.authFailures.delete(oldestKey);
+        }
+      }
+    }
+
+    this.authFailures.set(ipBucket, { count: 1, windowStart: nowMs });
+    return { count: 1, locked: 1 >= LIMITS.AUTH_FAILURE_LIMIT };
+  }
+
+  async clearAuthFailure(ipBucket: string): Promise<void> {
+    this.authFailures.delete(ipBucket);
+  }
+
+  async createAccessRequest(input: {
+    agentId: string;
+    reason: string;
+    tags: string[];
+    includeHtml: boolean;
+    nowMs?: number;
+  }): Promise<
+    | { ok: true; requestId: string; expiresAt: number }
+    | { ok: false; errorCode: string; message: string; hint: string }
+  > {
+    const now = input.nowMs ?? Date.now();
+    this.cleanup(now);
+
+    if (!this.isAgentsEnabledSync()) {
+      return {
+        ok: false,
+        errorCode: "agents_disabled",
+        message: "Agents are disabled.",
+        hint: "Ask the owner to re-enable agents on /items.",
+      };
+    }
+
+    if (!this.isSetupCompletedSync()) {
+      return {
+        ok: false,
+        errorCode: "vault_not_configured",
+        message: "Vault is not configured yet.",
+        hint: "Complete /setup first before calling vault_request.",
+      };
+    }
+
+    const agentPending = this.ctx.storage.sql
+      .exec<{ c: number }>(
+        "SELECT COUNT(*) AS c FROM access_requests WHERE agent_id = ? AND status = 'pending' AND expires_at >= ?",
+        input.agentId,
+        now,
+      )
+      .toArray()[0]?.c ?? 0;
+    if (agentPending >= LIMITS.MAX_PENDING_PER_AGENT) {
+      return {
+        ok: false,
+        errorCode: "too_many_pending_agent",
+        message: `Agent already has ${LIMITS.MAX_PENDING_PER_AGENT} pending vault requests.`,
+        hint: "Wait for an existing request to resolve via vault_result instead of creating a new one.",
+      };
+    }
+
+    const globalPending = this.ctx.storage.sql
+      .exec<{ c: number }>(
+        "SELECT COUNT(*) AS c FROM access_requests WHERE status = 'pending' AND expires_at >= ?",
+        now,
+      )
+      .toArray()[0]?.c ?? 0;
+    if (globalPending >= LIMITS.MAX_PENDING_GLOBAL) {
+      return {
+        ok: false,
+        errorCode: "too_many_pending_global",
+        message: `Maximum global pending vault requests (${LIMITS.MAX_PENDING_GLOBAL}) reached.`,
+        hint: "Wait for pending requests to be reviewed before retrying.",
+      };
+    }
+
+    const recent = this.requestCreations.get(input.agentId) ?? [];
+    if (recent.length >= LIMITS.MAX_REQUESTS_PER_AGENT_HOUR) {
+      return {
+        ok: false,
+        errorCode: "rate_limited_agent",
+        message: `Hourly vault request limit (${LIMITS.MAX_REQUESTS_PER_AGENT_HOUR}/hour) reached.`,
+        hint: "Pause and ask the owner before issuing further requests.",
+      };
+    }
+
+    const idBytes = new Uint8Array(16);
+    crypto.getRandomValues(idBytes);
+    const requestId = toBase64Url(idBytes);
+    const expiresAt = now + LIMITS.REQUEST_TTL_MS;
+
+    this.ctx.storage.sql.exec(
+      `INSERT INTO access_requests (
+        request_id, agent_id, reason, tags_json, include_html,
+        status, created_at, expires_at
+      ) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)`,
+      requestId,
+      input.agentId,
+      input.reason,
+      JSON.stringify(input.tags),
+      input.includeHtml ? 1 : 0,
+      now,
+      expiresAt,
+    );
+
+    recent.push(now);
+    this.requestCreations.set(input.agentId, recent);
+
+    return { ok: true, requestId, expiresAt };
+  }
+
+  async rollbackAccessRequest(
+    requestId: string,
+    agentId: string,
+  ): Promise<void> {
+    this.ctx.storage.sql.exec(
+      "DELETE FROM access_requests WHERE request_id = ? AND agent_id = ?",
+      requestId,
+      agentId,
+    );
+    const recent = this.requestCreations.get(agentId);
+    if (recent && recent.length > 0) {
+      recent.pop();
+      if (recent.length === 0) {
+        this.requestCreations.delete(agentId);
+      }
+    }
+  }
+
+  async getApproveContext(params: {
+    requestId: string;
+    all?: boolean;
+    before?: string;
+    nowMs?: number;
+  }): Promise<ApproveContextResult> {
+    const now = params.nowMs ?? Date.now();
+    this.cleanup(now);
+
+    const rows = this.ctx.storage.sql
+      .exec<AccessRequestRow>(
+        `SELECT request_id, agent_id, reason, tags_json, include_html, status, created_at, expires_at
+         FROM access_requests WHERE request_id = ? LIMIT 1`,
+        params.requestId,
+      )
+      .toArray();
+    if (rows.length === 0) {
+      return { status: "not_found" };
+    }
+    const reqRow = rows[0];
+    if (reqRow.status !== "pending" || reqRow.expires_at <= now) {
+      return { status: "gone" };
+    }
+
+    const requestTags = JSON.parse(reqRow.tags_json) as string[];
+    const filterByTags = !params.all && requestTags.length > 0;
+    const tagSet = filterByTags
+      ? new Set(requestTags.map((t) => t.toLowerCase()))
+      : null;
+
+    // Reads items ONLY (never touches item_bodies).
+    const conditions = ["collection = 'vault'"];
+    const bindings: SqlStorageValue[] = [];
+    if (params.before !== undefined) {
+      conditions.push("id < ?");
+      bindings.push(params.before);
+    }
+
+    const sql = `SELECT id, created_at, tags_json, summary_json
+      FROM items
+      WHERE ${conditions.join(" AND ")}
+      ORDER BY id DESC`;
+
+    const items: ApproveItemSummary[] = [];
+    let hasMore = false;
+    for (const row of this.ctx.storage.sql.exec<VaultSummaryRow>(
+      sql,
+      ...bindings,
+    )) {
+      if (row.summary_json === null) continue;
+      const tags = JSON.parse(row.tags_json) as string[];
+      if (tagSet && !tags.some((t) => tagSet.has(t.toLowerCase()))) {
+        continue;
+      }
+      const envObj = JSON.parse(row.summary_json) as SealedSummaryEnvelope;
+      items.push({
+        id: row.id,
+        tags,
+        created_at: row.created_at,
+        wrappedKey: envObj.wrappedKey,
+        summary: envObj.summary,
+      });
+      if (items.length > LIMITS.APPROVE_PAGE_SIZE) {
+        items.pop();
+        hasMore = true;
+        break;
+      }
+    }
+
+    return {
+      status: "ok",
+      requestId: reqRow.request_id,
+      agentId: reqRow.agent_id,
+      reason: reqRow.reason,
+      tags: requestTags,
+      createdAt: reqRow.created_at,
+      items,
+      next_before: hasMore ? items[items.length - 1].id : null,
+    };
+  }
+
+  async getVaultItemBody(itemId: string): Promise<VaultBodyPreview | null> {
+    this.cleanup();
+    const rows = this.ctx.storage.sql
+      .exec<{ summary_json: string | null; body_json: string }>(
+        `SELECT i.summary_json, b.body_json
+         FROM items i
+         JOIN item_bodies b ON b.item_id = i.id
+         WHERE i.id = ? AND i.collection = 'vault'
+         LIMIT 1`,
+        itemId,
+      )
+      .toArray();
+    if (rows.length === 0 || rows[0].summary_json === null) {
+      return null;
+    }
+    const summaryEnv = JSON.parse(
+      rows[0].summary_json,
+    ) as SealedSummaryEnvelope;
+    const bodyEnv = JSON.parse(rows[0].body_json) as SealedBodyEnvelope;
+    return {
+      wrappedKey: summaryEnv.wrappedKey,
+      body: bodyEnv.body,
+    };
+  }
+
+  async submitDecision(
+    params: SubmitDecisionInput,
+  ): Promise<SubmitDecisionResult> {
+    const now = params.nowMs ?? Date.now();
+    this.cleanup(now);
+
+    const rows = this.ctx.storage.sql
+      .exec<AccessRequestRow>(
+        `SELECT request_id, agent_id, reason, tags_json, include_html, status, created_at, expires_at
+         FROM access_requests WHERE request_id = ? LIMIT 1`,
+        params.requestId,
+      )
+      .toArray();
+    if (rows.length === 0) {
+      return {
+        ok: false,
+        status: 404,
+        errorCode: "not_found",
+        message: "Access request not found",
+      };
+    }
+    const reqRow = rows[0];
+    if (reqRow.status !== "pending" || reqRow.expires_at <= now) {
+      return {
+        ok: false,
+        status: 410,
+        errorCode: "already_resolved",
+        message: "Access request is no longer pending",
+      };
+    }
+
+    if (params.decision === "deny") {
+      this.ctx.storage.sql.exec(
+        "UPDATE access_requests SET status = 'denied', expires_at = ? WHERE request_id = ?",
+        now + LIMITS.RELEASE_TTL_MS,
+        params.requestId,
+      );
+      this.wakeWaiters(params.requestId);
+      return { ok: true, decision: "denied" };
+    }
+
+    if (!this.isAgentsEnabledSync()) {
+      return {
+        ok: false,
+        status: 403,
+        errorCode: "agents_disabled",
+        message: "Agents are disabled",
+      };
+    }
+
+    const submitted = params.items;
+    if (!Array.isArray(submitted) || submitted.length === 0) {
+      return {
+        ok: false,
+        status: 400,
+        errorCode: "empty_selection",
+        message: "Select at least one vault item to approve",
+      };
+    }
+    if (submitted.length > LIMITS.MAX_RELEASE_ITEMS) {
+      return {
+        ok: false,
+        status: 400,
+        errorCode: "too_many_items",
+        message: `At most ${LIMITS.MAX_RELEASE_ITEMS} items may be approved per request`,
+      };
+    }
+
+    const seenIds = new Set<string>();
+    const releaseItems: ReleaseItemEntry[] = [];
+    let totalTextBytes = 0;
+
+    try {
+      for (const entry of submitted) {
+        if (
+          !entry ||
+          typeof entry.id !== "string" ||
+          !entry.id.trim() ||
+          typeof entry.itemKey !== "string"
+        ) {
+          return {
+            ok: false,
+            status: 400,
+            errorCode: "invalid_item",
+            message: "Each item must include a valid id and base64url itemKey",
+          };
+        }
+        if (seenIds.has(entry.id)) {
+          return {
+            ok: false,
+            status: 400,
+            errorCode: "duplicate_item",
+            message: "Duplicate item IDs are not allowed",
+          };
+        }
+        seenIds.add(entry.id);
+
+        let itemKeyRaw: Uint8Array;
+        try {
+          itemKeyRaw = fromBase64Url(entry.itemKey);
+        } catch {
+          return {
+            ok: false,
+            status: 400,
+            errorCode: "invalid_item_key",
+            message: "itemKey is not valid base64url",
+          };
+        }
+        if (itemKeyRaw.byteLength !== 32) {
+          itemKeyRaw.fill(0);
+          return {
+            ok: false,
+            status: 400,
+            errorCode: "invalid_item_key",
+            message: "itemKey must be exactly 32 bytes",
+          };
+        }
+
+        const itemRows = this.ctx.storage.sql
+          .exec<VaultBodyRow>(
+            `SELECT i.id, i.created_at, i.tags_json, i.summary_json, b.body_json
+             FROM items i
+             JOIN item_bodies b ON b.item_id = i.id
+             WHERE i.id = ? AND i.collection = 'vault'
+             LIMIT 1`,
+            entry.id,
+          )
+          .toArray();
+        if (itemRows.length === 0) {
+          itemKeyRaw.fill(0);
+          return {
+            ok: false,
+            status: 400,
+            errorCode: "invalid_item",
+            message: "Selected item does not exist in vault",
+          };
+        }
+
+        const row = itemRows[0];
+        let content: ItemContent;
+        try {
+          const aesKey = await importAesKey(itemKeyRaw, ["decrypt"]);
+          const bodyEnv = JSON.parse(row.body_json) as SealedBodyEnvelope;
+          const contentJson = await openVaultBody(aesKey, row.id, bodyEnv);
+          content = JSON.parse(contentJson) as ItemContent;
+        } catch {
+          itemKeyRaw.fill(0);
+          return {
+            ok: false,
+            status: 400,
+            errorCode: "invalid_item_key",
+            message: "Submitted itemKey failed to decrypt vault item body",
+          };
+        }
+
+        const itemTextBytes =
+          encoder.encode(content.text ?? "").byteLength +
+          encoder.encode(content.html ?? "").byteLength +
+          encoder.encode(JSON.stringify(content.headers)).byteLength +
+          encoder.encode(content.forwarded_from ?? "").byteLength;
+        totalTextBytes += itemTextBytes;
+        if (totalTextBytes > LIMITS.MAX_RELEASE_TEXT_BYTES) {
+          itemKeyRaw.fill(0);
+          return {
+            ok: false,
+            status: 400,
+            errorCode: "release_too_large",
+            message: "Approved text bodies exceed the 2 MB release limit",
+          };
+        }
+
+        const inlineCandidates: InlineCandidateAttachment[] = [];
+        const pendingDownloads: InlineCandidateAttachment[] = [];
+        for (const att of content.attachments) {
+          const desc: InlineCandidateAttachment = {
+            index: att.index,
+            filename: att.filename,
+            content_type: att.content_type,
+            size: att.size,
+            blob_key: att.blob_key,
+            iv: att.iv,
+          };
+          if (isInlineTextAttachment(att)) {
+            inlineCandidates.push(desc);
+          } else {
+            pendingDownloads.push(desc);
+          }
+        }
+
+        releaseItems.push({
+          id: row.id,
+          created_at: row.created_at,
+          tags: JSON.parse(row.tags_json) as string[],
+          headers: content.headers,
+          forwarded_from: content.forwarded_from,
+          text: content.text,
+          html: content.html,
+          inline_candidates: inlineCandidates,
+          pending_downloads: pendingDownloads,
+          itemKeyRaw,
+        });
+      }
+
+      // Re-check request status and Kill Switch synchronously after all awaits before committing.
+      const checkNow = params.nowMs ?? Date.now();
+      if (!this.isAgentsEnabledSync()) {
+        for (const it of releaseItems) it.itemKeyRaw.fill(0);
+        releaseItems.length = 0;
+        return {
+          ok: false,
+          status: 403,
+          errorCode: "agents_disabled",
+          message: "Agents are disabled",
+        };
+      }
+      const recheck = this.ctx.storage.sql
+        .exec<{ status: string; expires_at: number }>(
+          "SELECT status, expires_at FROM access_requests WHERE request_id = ? LIMIT 1",
+          params.requestId,
+        )
+        .toArray();
+      if (
+        recheck.length === 0 ||
+        recheck[0].status !== "pending" ||
+        recheck[0].expires_at <= checkNow
+      ) {
+        for (const it of releaseItems) it.itemKeyRaw.fill(0);
+        releaseItems.length = 0;
+        return {
+          ok: false,
+          status: 410,
+          errorCode: "already_resolved",
+          message: "Access request is no longer pending",
+        };
+      }
+
+      const expiresAt = checkNow + LIMITS.RELEASE_TTL_MS;
+      const cancelKeepalive = this.scheduleReleaseKeepalive(
+        params.requestId,
+        LIMITS.RELEASE_TTL_MS,
+      );
+
+      this.releases.set(params.requestId, {
+        agentId: reqRow.agent_id,
+        items: releaseItems,
+        mintedDownloadUrls: new Map(),
+        expiresAt,
+        firstReadAt: null,
+        cancelKeepalive,
+      });
+
+      this.ctx.storage.sql.exec(
+        "UPDATE access_requests SET status = 'approved', expires_at = ? WHERE request_id = ?",
+        expiresAt,
+        params.requestId,
+      );
+
+      this.wakeWaiters(params.requestId);
+      return {
+        ok: true,
+        decision: "approved",
+        itemCount: releaseItems.length,
+      };
+    } catch (err) {
+      for (const it of releaseItems) it.itemKeyRaw.fill(0);
+      throw err;
+    }
+  }
+
+  private claimReleaseSync(params: {
+    requestId: string;
+    agentId: string;
+    includeHtml?: boolean;
+    nowMs?: number;
+  }): VaultClaimResult {
+    const now = params.nowMs ?? Date.now();
+
+    if (!this.isAgentsEnabledSync()) {
+      this.cleanup(now);
+      return { status: "disabled" };
+    }
+
+    // Check target request row before bulk cleanup so the first caller after expiry receives "expired".
+    const rows = this.ctx.storage.sql
+      .exec<AccessRequestRow>(
+        `SELECT request_id, agent_id, reason, tags_json, include_html, status, created_at, expires_at
+         FROM access_requests WHERE request_id = ? LIMIT 1`,
+        params.requestId,
+      )
+      .toArray();
+    if (rows.length === 0 || rows[0].agent_id !== params.agentId) {
+      this.cleanup(now);
+      return { status: "not_found" };
+    }
+
+    const row = rows[0];
+    if (row.expires_at <= now) {
+      const stale = this.releases.get(params.requestId);
+      if (stale) this.disposeRelease(params.requestId, stale);
+      this.ctx.storage.sql.exec(
+        "DELETE FROM access_requests WHERE request_id = ?",
+        params.requestId,
+      );
+      this.cleanup(now);
+      return { status: "expired" };
+    }
+
+    this.cleanup(now);
+
+    if (row.status === "pending") {
+      return {
+        status: "pending",
+        request_id: row.request_id,
+        expires_in_seconds: Math.max(0, Math.ceil((row.expires_at - now) / 1000)),
+      };
+    }
+
+    if (row.status === "denied") {
+      this.ctx.storage.sql.exec(
+        "DELETE FROM access_requests WHERE request_id = ?",
+        params.requestId,
+      );
+      return { status: "denied" };
+    }
+
+    // status === 'approved'
+    const release = this.releases.get(params.requestId);
+    if (
+      !release ||
+      release.agentId !== params.agentId ||
+      release.expiresAt <= now
+    ) {
+      if (release) this.disposeRelease(params.requestId, release);
+      this.ctx.storage.sql.exec(
+        "DELETE FROM access_requests WHERE request_id = ?",
+        params.requestId,
+      );
+      return { status: "expired" };
+    }
+
+    if (release.firstReadAt === null) {
+      release.firstReadAt = now;
+      release.expiresAt = Math.min(
+        now + LIMITS.REDELIVERY_GRACE_MS,
+        release.expiresAt,
+      );
+      release.cancelKeepalive();
+      release.cancelKeepalive = this.scheduleReleaseKeepalive(
+        params.requestId,
+        Math.max(0, release.expiresAt - now),
+      );
+      this.ctx.storage.sql.exec(
+        "UPDATE access_requests SET expires_at = ? WHERE request_id = ?",
+        release.expiresAt,
+        params.requestId,
+      );
+
+      for (const item of release.items) {
+        const urls: DownloadableAttachment[] = [];
+        for (const att of item.pending_downloads) {
+          const minted = this.mintDownloadTokenSync({
+            agentId: params.agentId,
+            collection: "vault",
+            blobKey: att.blob_key,
+            itemKey: item.itemKeyRaw,
+            iv: att.iv,
+            itemId: item.id,
+            attIndex: att.index,
+            filename: att.filename,
+            contentType: att.content_type,
+            size: att.size,
+          });
+          urls.push({
+            index: att.index,
+            filename: att.filename,
+            content_type: att.content_type,
+            size: att.size,
+            download_url: minted.download_url,
+            expires_in_seconds: minted.expires_in_seconds,
+            single_use: true,
+          });
+        }
+        release.mintedDownloadUrls.set(item.id, urls);
+      }
+    }
+
+    const effectiveIncludeHtml =
+      params.includeHtml !== undefined
+        ? params.includeHtml
+        : row.include_html === 1;
+
+    const outItems: VaultReleaseDoItem[] = release.items.map((item) => {
+      const hasNonEmptyHtml =
+        item.html !== null && item.html.trim().length > 0;
+      const omitHtml =
+        !effectiveIncludeHtml &&
+        item.text !== null &&
+        item.text.trim().length >= HTML_STUB_MIN_TRIMMED_CHARS;
+      const deliveredHtml = omitHtml ? null : item.html;
+      const hasHtml = omitHtml && hasNonEmptyHtml;
+
+      return {
+        id: item.id,
+        created_at: item.created_at,
+        tags: item.tags,
+        content: {
+          headers: item.headers,
+          forwarded_from: item.forwarded_from,
+          text: item.text,
+          html: deliveredHtml,
+        },
+        has_html: hasHtml,
+        inline_candidates: item.inline_candidates,
+        downloadable_attachments:
+          release.mintedDownloadUrls.get(item.id) ?? [],
+        itemKeyB64Url:
+          item.inline_candidates.length > 0
+            ? toBase64Url(item.itemKeyRaw)
+            : null,
+      };
+    });
+
+    return { status: "approved", items: outItems };
+  }
+
+  async claimVaultResult(params: {
+    requestId: string;
+    agentId: string;
+    includeHtml?: boolean;
+    nowMs?: number;
+  }): Promise<VaultClaimResult> {
+    return this.claimReleaseSync(params);
+  }
+
+  /**
+   * Abort-safe long-poll endpoint (called via doStub.fetch(..., { signal })).
+   * Detaches cleanly on abort and NEVER triggers firstReadAt.
+   */
+  override async fetch(request: Request): Promise<Response> {
+    const url = new URL(request.url);
+    if (request.method !== "POST" || url.pathname !== "/internal/wait") {
+      return new Response("Not found", { status: 404 });
+    }
+
+    const body = (await request.json()) as {
+      requestId: string;
+      agentId: string;
+      includeHtml?: boolean;
+      waitSeconds: number;
+    };
+
+    if (request.signal.aborted) {
+      return new Response(JSON.stringify({ aborted: true }), {
+        status: 499,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+
+    const initial = this.claimReleaseSync({
+      requestId: body.requestId,
+      agentId: body.agentId,
+      includeHtml: body.includeHtml,
+    });
+    if (initial.status !== "pending" || body.waitSeconds <= 0) {
+      return new Response(JSON.stringify(initial), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+
+    const waitMs = Math.min(
+      Math.max(0, body.waitSeconds) * 1000,
+      Math.max(0, initial.expires_in_seconds * 1000),
+    );
+
+    const wakeReason = await new Promise<"woken" | "timeout" | "abort" | "disabled">(
+      (resolve) => {
+        let settled = false;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+
+        const detach = () => {
+          if (timer !== undefined) {
+            clearTimeout(timer);
+            timer = undefined;
+          }
+          request.signal.removeEventListener("abort", onAbort);
+          const set = this.waiters.get(body.requestId);
+          if (set) {
+            set.delete(onNotify);
+            if (set.size === 0) {
+              this.waiters.delete(body.requestId);
+            }
+          }
+        };
+
+        const finish = (outcome: "woken" | "timeout" | "abort" | "disabled") => {
+          if (settled) return;
+          settled = true;
+          detach();
+          resolve(outcome);
+        };
+
+        const onNotify = (reason?: "disabled") => {
+          finish(reason === "disabled" ? "disabled" : "woken");
+        };
+        const onAbort = () => finish("abort");
+
+        let set = this.waiters.get(body.requestId);
+        if (!set) {
+          set = new Set();
+          this.waiters.set(body.requestId, set);
+        }
+        set.add(onNotify);
+        request.signal.addEventListener("abort", onAbort, { once: true });
+        timer = setTimeout(() => finish("timeout"), waitMs);
+      },
+    );
+
+    if (wakeReason === "abort" || request.signal.aborted) {
+      return new Response(JSON.stringify({ aborted: true }), {
+        status: 499,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+
+    if (wakeReason === "disabled") {
+      return new Response(JSON.stringify({ status: "disabled" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+
+    const result = this.claimReleaseSync({
+      requestId: body.requestId,
+      agentId: body.agentId,
+      includeHtml: body.includeHtml,
+    });
+    return new Response(JSON.stringify(result), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
   }
 }

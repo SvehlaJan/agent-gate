@@ -6,9 +6,13 @@ import {
   generateUuidV7,
   hmacSha256Hex,
   importAesKey,
+  importVaultPublicKey,
   sealBytes,
   sealInboxBody,
+  sealVaultBody,
+  sealVaultSummary,
   toBase64Url,
+  wrapItemKey,
 } from "./crypto";
 import type { GateDO } from "./gate-do";
 import {
@@ -313,16 +317,20 @@ export async function handleEmail(
     }
     collection = route.collection;
 
+    let vaultPublicKeyJwk: JsonWebKey | null = null;
     if (route.collection === "vault") {
-      await cancelActiveReader();
-      await rejectPostAuth("vault_not_configured", latestSizes, "vault");
-      return;
+      vaultPublicKeyJwk = await doStub.getVaultPublicKeyJwk();
+      if (!vaultPublicKeyJwk) {
+        await cancelActiveReader();
+        await rejectPostAuth("vault_not_configured", latestSizes, "vault");
+        return;
+      }
     }
 
     // Step 3: Fail-fast rawSize check (post-auth, BEFORE buffering body).
     if (message.rawSize > config.maxRawEmailBytes) {
       await cancelActiveReader();
-      await rejectPostAuth("oversize_raw_email", latestSizes, "inbox");
+      await rejectPostAuth("oversize_raw_email", latestSizes, collection);
       return;
     }
 
@@ -333,7 +341,7 @@ export async function handleEmail(
     latestSizes = { rawSize: totalBytes, headerBytes: headerBytesLen };
     if (totalBytes > config.maxRawEmailBytes) {
       await cancelActiveReader();
-      await rejectPostAuth("oversize_raw_email", latestSizes, "inbox");
+      await rejectPostAuth("oversize_raw_email", latestSizes, collection);
       return;
     }
 
@@ -346,7 +354,7 @@ export async function handleEmail(
       latestSizes = { rawSize: totalBytes, headerBytes: headerBytesLen };
       if (totalBytes > config.maxRawEmailBytes) {
         await cancelActiveReader();
-        await rejectPostAuth("oversize_raw_email", latestSizes, "inbox");
+        await rejectPostAuth("oversize_raw_email", latestSizes, collection);
         return;
       }
       chunks.push(value);
@@ -372,7 +380,7 @@ export async function handleEmail(
       raw = null;
       const parseMs = Date.now() - parseStart;
       latestSizes = { rawSize: totalBytes, headerBytes: headerBytesLen, parseMs };
-      await rejectPostAuth("parse_error", latestSizes, "inbox");
+      await rejectPostAuth("parse_error", latestSizes, collection);
       return;
     }
     const parseMs = Date.now() - parseStart;
@@ -386,27 +394,27 @@ export async function handleEmail(
         ? email.from.address.trim().toLowerCase()
         : null;
     if (parsedFrom !== verified.from) {
-      await rejectPostAuth("from_mismatch", latestSizes, "inbox");
+      await rejectPostAuth("from_mismatch", latestSizes, collection);
       return;
     }
 
     const parsedToList = flattenAddresses(email.to);
     if (!parsedToList.includes(verified.to)) {
-      await rejectPostAuth("to_mismatch", latestSizes, "inbox");
+      await rejectPostAuth("to_mismatch", latestSizes, collection);
       return;
     }
 
     const parsedMessageId =
       typeof email.messageId === "string" ? email.messageId.trim() : null;
     if (parsedMessageId !== verified.messageId) {
-      await rejectPostAuth("message_id_mismatch", latestSizes, "inbox");
+      await rejectPostAuth("message_id_mismatch", latestSizes, collection);
       return;
     }
 
     // Step 5: Enforce limits, filter attachments, and pre-check duplicate Message-ID.
     const rawSubject = email.subject ?? "";
     if (rawSubject.length > LIMITS.MAX_SUBJECT_CHARS) {
-      await rejectPostAuth("subject_too_long", latestSizes, "inbox");
+      await rejectPostAuth("subject_too_long", latestSizes, collection);
       return;
     }
 
@@ -429,13 +437,13 @@ export async function handleEmail(
 
       if (kept.length >= LIMITS.MAX_ATTACHMENTS) {
         email.attachments.length = 0;
-        await rejectPostAuth("too_many_attachments", latestSizes, "inbox");
+        await rejectPostAuth("too_many_attachments", latestSizes, collection);
         return;
       }
 
       if (att.filename && att.filename.length > LIMITS.MAX_FILENAME_CHARS) {
         email.attachments.length = 0;
-        await rejectPostAuth("filename_too_long", latestSizes, "inbox");
+        await rejectPostAuth("filename_too_long", latestSizes, collection);
         return;
       }
 
@@ -447,7 +455,7 @@ export async function handleEmail(
           attachmentBytes: bytes.byteLength,
           parseMs,
         };
-        await rejectPostAuth("oversize_attachment", latestSizes, "inbox");
+        await rejectPostAuth("oversize_attachment", latestSizes, collection);
         return;
       }
 
@@ -461,7 +469,7 @@ export async function handleEmail(
         contentType,
         size: bytes.byteLength,
         bytes,
-        blobKey: `inbox/${itemId}/${index}`,
+        blobKey: `${collection}/${itemId}/${index}`,
       });
       attachmentBytes += bytes.byteLength;
     }
@@ -509,55 +517,20 @@ export async function handleEmail(
       parseMs,
     };
     if (contentBytes > LIMITS.MAX_CONTENT_BYTES) {
-      await rejectPostAuth("oversize_content", latestSizes, "inbox");
+      await rejectPostAuth("oversize_content", latestSizes, collection);
       return;
     }
 
     const messageIdHmac = await hmacSha256Hex(
       config.sessionSecret,
-      `mid:inbox:${verified.messageId}`,
+      `mid:${collection}:${verified.messageId}`,
     );
     if (await doStub.hasMessageId(messageIdHmac)) {
-      await rejectPostAuth("duplicate_message_id", latestSizes, "inbox");
+      await rejectPostAuth("duplicate_message_id", latestSizes, collection);
       return;
     }
 
-    // Step 6: Seal and upload kept attachments sequentially (never Promise.all).
-    const blobStart = Date.now();
-    const inboxKey = await importAesKey(config.inboxKeyBytes, ["encrypt"]);
-
-    for (let i = 0; i < kept.length; i++) {
-      const att = kept[i];
-      try {
-        const aad = buildAad({
-          alg: "A256GCM",
-          id: itemId,
-          collection: "inbox",
-          part: `att:${i}`,
-        });
-        const { iv, ciphertext } = await sealBytes(inboxKey, att.bytes!, aad);
-        att.bytes = null;
-        await blobStore.put(att.blobKey, ciphertext);
-        uploadedKeys.push(att.blobKey);
-        descriptors[i].iv = toBase64Url(iv);
-      } catch {
-        att.bytes = null;
-        const blobMs = Date.now() - blobStart;
-        latestSizes = { ...latestSizes, blobMs };
-        await rollbackBlobs(blobStore, uploadedKeys);
-        await rejectPostAuth("blob_put_failed", latestSizes, "inbox");
-        return;
-      }
-    }
-    const blobMs = Date.now() - blobStart;
-    latestSizes = { ...latestSizes, blobMs };
-
-    // Step 7: Seal body and persist atomically in GateDO; roll back blobs on any failure.
-    const sealedBody = await sealInboxBody(
-      inboxKey,
-      itemId,
-      JSON.stringify(content),
-    );
+    // Step 6 & 7: Seal attachments sequentially (never Promise.all), then body/summary, and persist.
     const metadata: ItemMetadata = {
       from: verified.from,
       forwarded_from: forwardedFrom,
@@ -571,30 +544,112 @@ export async function handleEmail(
       })),
     };
 
+    const blobStart = Date.now();
+    const alg = collection === "vault" ? "RSA-OAEP-256+A256GCM" : "A256GCM";
+    let itemKeyRaw: Uint8Array | null = null;
+    let putInput: Parameters<GateDO["putItem"]>[0];
+
+    try {
+      let sealKey: CryptoKey;
+      let wrappedKey: string | null = null;
+
+      if (collection === "vault") {
+        const vaultPublicKey = await importVaultPublicKey(vaultPublicKeyJwk!);
+        itemKeyRaw = new Uint8Array(32);
+        crypto.getRandomValues(itemKeyRaw);
+        sealKey = await importAesKey(itemKeyRaw, ["encrypt"]);
+        wrappedKey = await wrapItemKey(vaultPublicKey, itemKeyRaw);
+      } else {
+        sealKey = await importAesKey(config.inboxKeyBytes, ["encrypt"]);
+      }
+
+      for (let i = 0; i < kept.length; i++) {
+        const att = kept[i];
+        try {
+          const aad = buildAad({
+            alg,
+            id: itemId,
+            collection,
+            part: `att:${i}`,
+          });
+          const { iv, ciphertext } = await sealBytes(sealKey, att.bytes!, aad);
+          att.bytes = null;
+          await blobStore.put(att.blobKey, ciphertext);
+          uploadedKeys.push(att.blobKey);
+          descriptors[i].iv = toBase64Url(iv);
+        } catch {
+          att.bytes = null;
+          const blobMs = Date.now() - blobStart;
+          latestSizes = { ...latestSizes, blobMs };
+          await rollbackBlobs(blobStore, uploadedKeys);
+          await rejectPostAuth("blob_put_failed", latestSizes, collection);
+          return;
+        }
+      }
+
+      const blobMs = Date.now() - blobStart;
+      latestSizes = { ...latestSizes, blobMs };
+
+      if (collection === "vault") {
+        const sealedBody = await sealVaultBody(
+          sealKey,
+          itemId,
+          JSON.stringify(content),
+        );
+        const sealedSummary = await sealVaultSummary(
+          sealKey,
+          itemId,
+          wrappedKey!,
+          JSON.stringify(metadata),
+        );
+        putInput = {
+          id: itemId,
+          collection: "vault",
+          tags: route.tags,
+          metadata: null,
+          summary: sealedSummary,
+          messageIdHmac,
+          attachmentCount: kept.length,
+          createdAt,
+          body: sealedBody,
+        };
+      } else {
+        const sealedBody = await sealInboxBody(
+          sealKey,
+          itemId,
+          JSON.stringify(content),
+        );
+        putInput = {
+          id: itemId,
+          collection: "inbox",
+          tags: route.tags,
+          metadata,
+          summary: null,
+          messageIdHmac,
+          attachmentCount: kept.length,
+          createdAt,
+          body: sealedBody,
+        };
+      }
+    } finally {
+      itemKeyRaw?.fill(0);
+    }
+
+    const blobMs = latestSizes.blobMs ?? 0;
     let putResult:
       | { ok: true }
       | { ok: false; errorCode: "duplicate_message_id" };
     try {
-      putResult = await doStub.putItem({
-        id: itemId,
-        collection: "inbox",
-        tags: route.tags,
-        metadata,
-        summary: null,
-        messageIdHmac,
-        attachmentCount: kept.length,
-        createdAt,
-        body: sealedBody,
-      });
+      putResult = await doStub.putItem(putInput);
     } catch {
       await rollbackBlobs(blobStore, uploadedKeys);
-      await rejectPostAuth("store_failed", latestSizes, "inbox");
+      await rejectPostAuth("store_failed", latestSizes, collection);
       return;
     }
 
     if (!putResult.ok) {
       await rollbackBlobs(blobStore, uploadedKeys);
-      await rejectPostAuth(putResult.errorCode, latestSizes, "inbox");
+      await rejectPostAuth(putResult.errorCode, latestSizes, collection);
       return;
     }
 
@@ -603,7 +658,7 @@ export async function handleEmail(
       event: "email.ingest",
       outcome: "ok",
       itemId,
-      collection: "inbox",
+      collection,
       tagCount: route.tags.length,
       attachmentCount: kept.length,
       rawSize: totalBytes,

@@ -10,10 +10,20 @@ import {
   importAesKey,
   openBytes,
   openInboxBody,
+  openVaultBody,
+  openVaultSummary,
+  sha256Base64Url,
+  toBase64Url,
 } from "../src/crypto";
 import { handleEmail } from "../src/email";
 import type { GateDO } from "../src/gate-do";
-import type { Env, ItemContent, ItemMetadata, SealedBodyEnvelope } from "../src/types";
+import type {
+  Env,
+  ItemContent,
+  ItemMetadata,
+  SealedBodyEnvelope,
+  SealedSummaryEnvelope,
+} from "../src/types";
 
 const typedEnv = env as Env;
 const encoder = new TextEncoder();
@@ -1573,5 +1583,175 @@ describe("handleEmail (Task 6)", () => {
     const expectedFallback = new Date(stored.items[1].created_at).toISOString();
     expect(meta2.date).toBe(expectedFallback);
     expect(content2.headers.date).toBe(expectedFallback);
+  });
+
+  it("seals vault email summary, body, and PDF attachment blob with wrapped per-item Item Key after setup", async () => {
+    const testEnv = makeTestEnv();
+    const doStub = freshStub("vault-ingest-sealed");
+    const blobs = new MemoryBlobStore();
+
+    // Generate RSA-OAEP-2048 keypair and complete setup on the DO.
+    const kp = (await crypto.subtle.generateKey(
+      {
+        name: "RSA-OAEP",
+        modulusLength: 2048,
+        publicExponent: new Uint8Array([1, 0, 1]),
+        hash: "SHA-256",
+      },
+      true,
+      ["encrypt", "decrypt"],
+    )) as CryptoKeyPair;
+    const pubJwk = (await crypto.subtle.exportKey("jwk", kp.publicKey)) as JsonWebKey;
+    const salt = new Uint8Array(16);
+    crypto.getRandomValues(salt);
+    const authKey = new Uint8Array(32);
+    crypto.getRandomValues(authKey);
+    const iv = new Uint8Array(12);
+    crypto.getRandomValues(iv);
+    const wrappedPriv = new Uint8Array(64);
+    crypto.getRandomValues(wrappedPriv);
+
+    await doStub.completeSetup({
+      publicKeyJwk: { kty: "RSA", alg: "RSA-OAEP-256", n: pubJwk.n, e: pubJwk.e },
+      kdfParams: {
+        v: 1,
+        alg: "PBKDF2-SHA256",
+        salt: toBase64Url(salt),
+        iterations: LIMITS.PBKDF2_ITERATIONS,
+      },
+      authKeyHash: await sha256Base64Url(authKey),
+      wrappedPrivateKey: {
+        v: 1,
+        alg: "A256GCM",
+        format: "pkcs8",
+        iv: toBase64Url(iv),
+        wrappedKey: toBase64Url(wrappedPriv),
+      },
+    });
+
+    const pdfBytes = encoder.encode("%PDF-1.7\nConfidential invoice #42\n%%EOF");
+    const mid = "<vault-invoice-1@example.com>";
+    const rawBytes = buildMultipartEmail({
+      to: "vault+tax+invoice@example.com",
+      subject: "Invoice 2026-042",
+      messageId: mid,
+      text: "---------- Forwarded message ---------\nFrom: Acme Billing <billing@acme.example>\n\nAttached invoice.",
+      parts: [
+        {
+          filename: "invoice-42.pdf",
+          contentType: "application/pdf",
+          disposition: "attachment",
+          data: pdfBytes,
+        },
+      ],
+    });
+
+    const m1 = makeMockMessage({
+      to: "vault+tax+invoice@example.com",
+      rawBytes,
+    });
+    await handleEmail(m1.message, testEnv, makeCtx(), { blobStore: blobs, doStub });
+    expect(m1.getRejected()).toBeNull();
+
+    const stored = await runInDurableObject(doStub, async (_instance, state) => {
+      const items = state.storage.sql
+        .exec<{
+          id: string;
+          collection: string;
+          tags_json: string;
+          metadata_json: string | null;
+          summary_json: string | null;
+          attachment_count: number;
+        }>("SELECT id, collection, tags_json, metadata_json, summary_json, attachment_count FROM items")
+        .toArray();
+      const bodies = state.storage.sql
+        .exec<{ item_id: string; body_json: string }>(
+          "SELECT item_id, body_json FROM item_bodies",
+        )
+        .toArray();
+      return { items, bodies };
+    });
+
+    expect(stored.items).toHaveLength(1);
+    const row = stored.items[0];
+    expect(row.collection).toBe("vault");
+    expect(JSON.parse(row.tags_json)).toEqual(["tax", "invoice"]);
+    expect(row.metadata_json).toBeNull();
+    expect(row.summary_json).not.toBeNull();
+    expect(row.attachment_count).toBe(1);
+
+    // Verify R2 holds ciphertext only under vault/<id>/0 (no plaintext PDF header).
+    const blobKey = `vault/${row.id}/0`;
+    const ciphertext = await blobs.get(blobKey);
+    expect(ciphertext).not.toBeNull();
+    expect(new TextDecoder().decode(ciphertext!)).not.toContain("%PDF-");
+
+    // Unwrap Item Key with RSA private key and decrypt summary, body, and PDF blob.
+    const summaryEnv = JSON.parse(row.summary_json!) as SealedSummaryEnvelope;
+    expect(summaryEnv.alg).toBe("RSA-OAEP-256+A256GCM");
+    const rawItemKey = new Uint8Array(
+      await crypto.subtle.decrypt(
+        { name: "RSA-OAEP" },
+        kp.privateKey,
+        fromBase64Url(summaryEnv.wrappedKey),
+      ),
+    );
+    const itemKey = await importAesKey(rawItemKey, ["decrypt"]);
+
+    const summary = JSON.parse(
+      await openVaultSummary(itemKey, row.id, summaryEnv),
+    ) as ItemMetadata;
+    expect(summary.subject).toBe("Invoice 2026-042");
+    expect(summary.forwarded_from).toBe("Acme Billing <billing@acme.example>");
+    expect(summary.attachments).toHaveLength(1);
+    expect(summary.attachments[0].filename).toBe("invoice-42.pdf");
+
+    const bodyEnv = JSON.parse(stored.bodies[0].body_json) as SealedBodyEnvelope;
+    expect(bodyEnv.alg).toBe("RSA-OAEP-256+A256GCM");
+    const content = JSON.parse(
+      await openVaultBody(itemKey, row.id, bodyEnv),
+    ) as ItemContent;
+    expect(content.text).toContain("Attached invoice.");
+    expect(content.attachments[0].blob_key).toBe(blobKey);
+
+    const attPlain = await openBytes(
+      itemKey,
+      fromBase64Url(content.attachments[0].iv),
+      ciphertext!,
+      buildAad({
+        alg: "RSA-OAEP-256+A256GCM",
+        id: row.id,
+        collection: "vault",
+        part: "att:0",
+      }),
+    );
+    expect(attPlain).toEqual(pdfBytes);
+
+    // Duplicate vault Message-ID rejects cleanly with duplicate_message_id.
+    const mDup = makeMockMessage({
+      to: "vault+tax@example.com",
+      rawBytes: buildMultipartEmail({
+        to: "vault+tax@example.com",
+        subject: "Invoice 2026-042 dup",
+        messageId: mid,
+        text: "dup",
+      }),
+    });
+    await handleEmail(mDup.message, testEnv, makeCtx(), { blobStore: blobs, doStub });
+    expect(mDup.getRejected()).toBe("Message rejected");
+    expect(loggedLines[loggedLines.length - 1].errorCode).toBe("duplicate_message_id");
+
+    // Same Message-ID is scoped per collection (mid:inbox: vs mid:vault:).
+    const mInbox = makeMockMessage({
+      to: "inbox+tax@example.com",
+      rawBytes: buildMultipartEmail({
+        to: "inbox+tax@example.com",
+        subject: "Invoice copy",
+        messageId: mid,
+        text: "inbox copy",
+      }),
+    });
+    await handleEmail(mInbox.message, testEnv, makeCtx(), { blobStore: blobs, doStub });
+    expect(mInbox.getRejected()).toBeNull();
   });
 });

@@ -3,6 +3,7 @@ import { handleEmail } from "./email";
 import { generateTraceId, logEvent } from "./log";
 import { handleMcp } from "./mcp";
 import type { Env } from "./types";
+import { handleWebRequest } from "./web/routes";
 
 export { GateDO } from "./gate-do";
 
@@ -32,6 +33,10 @@ export default {
       }
       if (url.pathname.startsWith("/d/")) {
         return await handleDownload(request, url.pathname.slice(3), env, traceId);
+      }
+      const webRes = await handleWebRequest(request, url, env, traceId);
+      if (webRes) {
+        return webRes;
       }
       return jsonError("Not found", traceId, 404);
     } catch {
