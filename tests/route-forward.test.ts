@@ -243,11 +243,24 @@ describe("extractForwardedFrom", () => {
       "<!--".repeat(4096),
       "<".repeat(16384),
       "<div>".repeat(3276),
+      "<script>" + "</script".repeat(2046) + ">",
+      "<style>" + "</style".repeat(2339) + ">",
     ]) {
       const start = Date.now();
       expect(extractForwardedFrom(null, payload)).toBeNull();
       expect(Date.now() - start).toBeLessThan(200);
     }
+  });
+
+  it("preserves UTF-16 index alignment with U+0130 (Turkish İ) before script/style tags", () => {
+    const prefix = "\u0130".repeat(80);
+    const leakedScript = `${prefix}<script>---------- Forwarded message ---------\nFrom: leak@example.com`;
+    expect(extractForwardedFrom(null, leakedScript)).toBeNull();
+
+    const closedStyleWithForward = `${prefix}<style>body{}</style>---------- Forwarded message ---------\nFrom: real@example.com`;
+    expect(extractForwardedFrom(null, closedStyleWithForward)).toBe(
+      "real@example.com",
+    );
   });
 
   it("ignores forward markers well past the top prefix and bounds output length", () => {

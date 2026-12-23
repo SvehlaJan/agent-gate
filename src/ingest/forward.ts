@@ -45,7 +45,7 @@ function decodeHtmlEntities(input: string): string {
 }
 
 function stripRawTagBlock(input: string, tagName: string): string {
-  const lower = input.toLowerCase();
+  const lower = input.replace(/[A-Z]/g, (c) => c.toLowerCase());
   const open = `<${tagName}`;
   const close = `</${tagName}`;
   let out = "";
@@ -77,21 +77,20 @@ function stripRawTagBlock(input: string, tagName: string): string {
 
     let searchPos = openEnd + 1;
     let nextPos = input.length;
-    while (searchPos < input.length) {
+    while (searchPos < lower.length) {
       const closeStart = lower.indexOf(close, searchPos);
       if (closeStart === -1) {
         break;
       }
-      const closeEnd = lower.indexOf(">", closeStart + close.length);
-      if (closeEnd === -1) {
+      let i = closeStart + close.length;
+      while (i < lower.length && /\s/.test(lower[i])) {
+        i++;
+      }
+      if (i < lower.length && lower[i] === ">") {
+        nextPos = i + 1;
         break;
       }
-      const trailing = lower.slice(closeStart + close.length, closeEnd);
-      if (/^\s*$/.test(trailing)) {
-        nextPos = closeEnd + 1;
-        break;
-      }
-      searchPos = closeStart + close.length;
+      searchPos = i;
     }
     pos = nextPos;
   }
