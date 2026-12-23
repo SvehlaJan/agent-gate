@@ -52,6 +52,7 @@ const HEADER_POSITION_ERROR_CODES = new Set([
 ]);
 
 const MAX_HEADER_NAMES = 20;
+const MAX_HEADER_NAME_LENGTH = 64;
 
 function bytesToHex(bytes: Uint8Array): string {
   let hex = "";
@@ -72,7 +73,10 @@ export function sanitizeHeaderNames(names: string[]): string[] {
   for (const name of names) {
     if (out.length >= MAX_HEADER_NAMES) break;
     if (typeof name !== "string") continue;
-    const cleaned = name.toLowerCase().replace(/[^a-z0-9-]/g, "");
+    const cleaned = name
+      .toLowerCase()
+      .replace(/[^a-z0-9-]/g, "")
+      .slice(0, MAX_HEADER_NAME_LENGTH);
     if (cleaned.length > 0) {
       out.push(cleaned);
     }
@@ -97,15 +101,15 @@ function expandIpv6ToHextets(ip: string): string[] | null {
   const halves = ip.split("::");
   if (halves.length > 2) return null;
 
-  const parseSide = (side: string): string[] | null => {
+  const parseSide = (side: string, allowIpv4: boolean): string[] | null => {
     if (side === "") return [];
     const tokens = side.split(":");
     const groups: string[] = [];
     for (let i = 0; i < tokens.length; i++) {
       const tok = tokens[i];
       if (tok.includes(".")) {
-        // Trailing IPv4-mapped segment (e.g. ::ffff:192.0.2.1)
-        if (i !== tokens.length - 1) return null;
+        // RFC 4291 §2.2: embedded dotted-quad IPv4 is only valid as the least-significant 32 bits.
+        if (!allowIpv4 || i !== tokens.length - 1) return null;
         const v4 = parseIpv4(tok);
         if (!v4) return null;
         const octets = v4.split(".").map(Number);
@@ -119,14 +123,14 @@ function expandIpv6ToHextets(ip: string): string[] | null {
     return groups;
   };
 
-  const left = parseSide(halves[0]);
+  const left = parseSide(halves[0], halves.length === 1);
   if (!left) return null;
 
   if (halves.length === 1) {
     return left.length === 8 ? left : null;
   }
 
-  const right = parseSide(halves[1]);
+  const right = parseSide(halves[1], true);
   if (!right) return null;
 
   const missing = 8 - (left.length + right.length);
@@ -147,6 +151,19 @@ export function normalizeClientIp(raw: string): string | null {
   if (!trimmed.includes(":")) return null;
   const groups = expandIpv6ToHextets(trimmed);
   if (!groups) return null;
+  // IPv4-mapped IPv6 (::ffff:0:0/96) normalizes identically to bare IPv4.
+  if (
+    groups[0] === "0000" &&
+    groups[1] === "0000" &&
+    groups[2] === "0000" &&
+    groups[3] === "0000" &&
+    groups[4] === "0000" &&
+    groups[5] === "ffff"
+  ) {
+    const hi = parseInt(groups[6], 16);
+    const lo = parseInt(groups[7], 16);
+    return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+  }
   return `${groups[0]}:${groups[1]}:${groups[2]}:${groups[3]}::/64`;
 }
 
@@ -198,7 +215,13 @@ export function logEvent(
       safe.headerNames = sanitizeHeaderNames(value);
       continue;
     }
-    safe[key] = value;
+    if (
+      typeof value === "string" ||
+      (typeof value === "number" && Number.isFinite(value)) ||
+      typeof value === "boolean"
+    ) {
+      safe[key] = value;
+    }
   }
 
   console.log(JSON.stringify(safe));

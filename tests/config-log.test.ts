@@ -180,12 +180,13 @@ describe("generateTraceId", () => {
 });
 
 describe("sanitizeHeaderNames", () => {
-  it("lowercases, strips invalid chars, drops empties, and caps at 20 names", () => {
+  it("lowercases, strips invalid chars, caps name length at 64, drops empties, and caps at 20 names", () => {
     const input = [
       "Authentication-Results",
       "  X-Custom_Header:val!  ",
       "$$$",
       "ARC-Seal",
+      `X-${"a".repeat(100)}`,
       ...Array.from({ length: 25 }, (_, i) => `H-${i}`),
     ];
     const out = sanitizeHeaderNames(input);
@@ -193,8 +194,11 @@ describe("sanitizeHeaderNames", () => {
     expect(out[0]).toBe("authentication-results");
     expect(out[1]).toBe("x-customheaderval");
     expect(out[2]).toBe("arc-seal");
+    expect(out[3].length).toBe(64);
+    expect(out[3]).toBe(`x-${"a".repeat(62)}`);
     for (const name of out) {
       expect(name).toMatch(/^[a-z0-9-]+$/);
+      expect(name.length).toBeLessThanOrEqual(64);
     }
   });
 });
@@ -215,6 +219,59 @@ describe("normalizeClientIp & computeIpTag", () => {
     expect(normalizeClientIp("::1")).toBe("0000:0000:0000:0000::/64");
     expect(normalizeClientIp("fe80::1")).toBe("fe80:0000:0000:0000::/64");
     expect(normalizeClientIp("not-an-ip")).toBeNull();
+
+    // IPv4-mapped IPv6 (::ffff:0:0/96) normalizes to canonical dotted-decimal IPv4
+    expect(normalizeClientIp("::ffff:192.0.2.1")).toBe("192.0.2.1");
+    expect(normalizeClientIp("::ffff:c000:0201")).toBe("192.0.2.1");
+    expect(normalizeClientIp("0:0:0:0:0:ffff:192.0.2.1")).toBe("192.0.2.1");
+    expect(normalizeClientIp("::ffff:203.0.113.5")).toBe("203.0.113.5");
+    expect(normalizeClientIp("::ffff:203.0.113.5")).not.toBe(
+      normalizeClientIp("::ffff:192.0.2.1"),
+    );
+
+    // Invalid IPv6 literals must be rejected
+    for (const bad of [
+      "192.0.2.1::1",
+      "2001:db8:192.0.2.1::",
+      "2001:db8::1::2",
+      "2001:db8::0:0:0:0:0:1",
+      ":::",
+      "2001:db8:0:0:0:0:1",
+      "2001:db8:0:0:0:0:0:0:1",
+    ]) {
+      expect(normalizeClientIp(bad), `expected ${bad} to be rejected`).toBeNull();
+    }
+  });
+
+  it("matches ipTag between bare IPv4 and IPv4-mapped IPv6, and separates distinct mapped IPs", async () => {
+    const bare = new Request("https://gate.example.com/", {
+      headers: { "CF-Connecting-IP": "192.0.2.1" },
+    });
+    const mappedDotted = new Request("https://gate.example.com/", {
+      headers: { "CF-Connecting-IP": "::ffff:192.0.2.1" },
+    });
+    const mappedHex = new Request("https://gate.example.com/", {
+      headers: { "CF-Connecting-IP": "::ffff:c000:0201" },
+    });
+    const mappedOther = new Request("https://gate.example.com/", {
+      headers: { "CF-Connecting-IP": "::ffff:203.0.113.5" },
+    });
+    const loopback = new Request("https://gate.example.com/", {
+      headers: { "CF-Connecting-IP": "::1" },
+    });
+
+    const tBare = await computeIpTag("secret-1", bare);
+    const tMappedDotted = await computeIpTag("secret-1", mappedDotted);
+    const tMappedHex = await computeIpTag("secret-1", mappedHex);
+    const tMappedOther = await computeIpTag("secret-1", mappedOther);
+    const tLoopback = await computeIpTag("secret-1", loopback);
+
+    expect(tBare).toMatch(/^[0-9a-f]{8}$/);
+    expect(tMappedDotted).toBe(tBare);
+    expect(tMappedHex).toBe(tBare);
+    expect(tMappedOther).not.toBe(tBare);
+    expect(tLoopback).not.toBe(tBare);
+    expect(tLoopback).not.toBe(tMappedOther);
   });
 
   it("reads strictly from CF-Connecting-IP and ignores X-Forwarded-For", async () => {
@@ -356,6 +413,35 @@ describe("logEvent", () => {
     const parsed = JSON.parse(spy.mock.calls[0][0]) as Record<string, unknown>;
     expect(parsed.headerNames).toBeUndefined();
     expect(parsed.errorCode).toBe("oversize_raw_email");
+  });
+
+  it("drops non-scalar values on allowlisted keys (objects, arrays, null, NaN, Infinity, BigInt)", () => {
+    const spy = vi.spyOn(console, "log").mockImplementation(() => {});
+    logEvent(
+      { logEnabled: true },
+      {
+        traceId: "abcd1234",
+        event: "mcp.call",
+        outcome: "ok",
+        agentId: { nested: "secret" },
+        toolName: ["inbox_read"],
+        itemId: null,
+        rawSize: Number.NaN,
+        contentBytes: Number.POSITIVE_INFINITY,
+        attachmentBytes: Number.NEGATIVE_INFINITY,
+        parseMs: BigInt(42),
+        durationMs: 12.5,
+        status: 200,
+      },
+    );
+    const parsed = JSON.parse(spy.mock.calls[0][0]) as Record<string, unknown>;
+    expect(parsed).toEqual({
+      traceId: "abcd1234",
+      event: "mcp.call",
+      outcome: "ok",
+      durationMs: 12.5,
+      status: 200,
+    });
   });
 
   it("emits nothing when logEnabled is false", () => {
