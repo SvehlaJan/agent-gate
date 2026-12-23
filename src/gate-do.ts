@@ -167,6 +167,7 @@ export class GateDO extends DurableObject<Env> {
     meta: MintDownloadTokenInput,
     ttlMs?: number,
   ): { token: string; download_url: string; expires_in_seconds: number } {
+    const { publicBaseUrl } = this.getConfig();
     const effectiveTtlMs = Math.max(0, ttlMs ?? LIMITS.DOWNLOAD_TOKEN_TTL_MS);
     const randomBytes = new Uint8Array(32);
     crypto.getRandomValues(randomBytes);
@@ -210,7 +211,7 @@ export class GateDO extends DurableObject<Env> {
 
     return {
       token,
-      download_url: `${this.getConfig().publicBaseUrl}/d/${token}`,
+      download_url: `${publicBaseUrl}/d/${token}`,
       expires_in_seconds: Math.max(0, Math.ceil(effectiveTtlMs / 1000)),
     };
   }

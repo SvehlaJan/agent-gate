@@ -912,3 +912,159 @@ describe("Fix Round 1 review regressions", () => {
     expect(String(extraRead.payload.hint)).toContain("include_html");
   });
 });
+
+describe("Final fix wave regressions", () => {
+  it("logs attachment.download reject telemetry with blob_get_failed and decrypt_failed in handleDownload", async () => {
+    const stub = getGateStub();
+    const capture = captureLogs();
+    try {
+      // 1. Simulate R2 blobStore.get failure
+      const missingKey = `inbox/missing-r2-${++seq}/0`;
+      const mintedBlobFail = await stub.mintDownloadToken({
+        agentId: "agent-alpha",
+        collection: "inbox",
+        blobKey: missingKey,
+        itemKey: null,
+        iv: "AAAAAAAAAAAAAAAA",
+        itemId: `item-blob-fail-${seq}`,
+        attIndex: 0,
+        filename: "report.pdf",
+        contentType: "application/pdf",
+        size: 100,
+      });
+
+      const getSpy = vi
+        .spyOn(typedEnv.BLOBS, "get")
+        .mockRejectedValueOnce(new Error("Simulated R2 read error"));
+      const blobFailRes = await SELF.fetch(mintedBlobFail.download_url, {
+        method: "GET",
+      });
+      getSpy.mockRestore();
+
+      expect(blobFailRes.status).toBe(500);
+      const blobFailJson = (await blobFailRes.json()) as { traceId: string };
+      const blobFailLog = capture.logs.find(
+        (l) => l.traceId === blobFailJson.traceId,
+      );
+      expect(blobFailLog).toBeDefined();
+      expect(blobFailLog?.event).toBe("attachment.download");
+      expect(blobFailLog?.outcome).toBe("reject");
+      expect(blobFailLog?.errorCode).toBe("blob_get_failed");
+      expect(blobFailLog?.agentId).toBe("agent-alpha");
+      expect(blobFailLog?.collection).toBe("inbox");
+      expect(blobFailLog?.status).toBe(500);
+      expect(typeof blobFailLog?.blobMs).toBe("number");
+      expect(typeof blobFailLog?.durationMs).toBe("number");
+
+      // 2. Simulate AES-GCM decrypt failure (corrupted ciphertext)
+      const corruptItemId = `item-decrypt-fail-${++seq}`;
+      const corruptKey = `inbox/${corruptItemId}/0`;
+      await typedEnv.BLOBS.put(corruptKey, new Uint8Array([1, 2, 3, 4, 5]));
+      const mintedDecryptFail = await stub.mintDownloadToken({
+        agentId: "agent-alpha",
+        collection: "inbox",
+        blobKey: corruptKey,
+        itemKey: null,
+        iv: "AAAAAAAAAAAAAAAA",
+        itemId: corruptItemId,
+        attIndex: 0,
+        filename: "corrupt.pdf",
+        contentType: "application/pdf",
+        size: 5,
+      });
+
+      const decryptFailRes = await SELF.fetch(mintedDecryptFail.download_url, {
+        method: "GET",
+      });
+      await typedEnv.BLOBS.delete(corruptKey);
+
+      expect(decryptFailRes.status).toBe(500);
+      const decryptFailJson = (await decryptFailRes.json()) as { traceId: string };
+      const decryptFailLog = capture.logs.find(
+        (l) => l.traceId === decryptFailJson.traceId,
+      );
+      expect(decryptFailLog).toBeDefined();
+      expect(decryptFailLog?.event).toBe("attachment.download");
+      expect(decryptFailLog?.outcome).toBe("reject");
+      expect(decryptFailLog?.errorCode).toBe("decrypt_failed");
+      expect(decryptFailLog?.agentId).toBe("agent-alpha");
+      expect(decryptFailLog?.itemId).toBe(corruptItemId);
+      expect(decryptFailLog?.collection).toBe("inbox");
+      expect(decryptFailLog?.status).toBe(500);
+      expect(typeof decryptFailLog?.blobMs).toBe("number");
+      expect(typeof decryptFailLog?.durationMs).toBe("number");
+    } finally {
+      capture.restore();
+    }
+  });
+
+  it("does not mint doomed /d/:token URLs in inbox_read when inline candidate R2 blob is missing", async () => {
+    const stub = getGateStub();
+    const { importAesKey, sealInboxBody } = await import("../src/crypto");
+    const aesKey = await importAesKey(new Uint8Array(32), ["encrypt"]);
+    const id = `01900000-0000-7000-8001-${String(++seq).padStart(12, "0")}`;
+    const missingBlobKey = `inbox/${id}/0`;
+    const sealed = await sealInboxBody(
+      aesKey,
+      id,
+      JSON.stringify({
+        headers: {
+          from: "owner@example.com",
+          to: "inbox+missingblob@example.com",
+          subject: "Missing inline blob",
+          date: "2026-06-15T12:00:00.000Z",
+          message_id: `<missing-blob-${seq}@example.com>`,
+        },
+        forwarded_from: null,
+        text: "Attachment blob was deleted from R2.",
+        html: null,
+        attachments: [
+          {
+            index: 0,
+            filename: "gone.ics",
+            content_type: "text/calendar",
+            size: 128,
+            blob_key: missingBlobKey,
+            iv: "AAAAAAAAAAAAAAAA",
+          },
+        ],
+      }),
+    );
+
+    const put = await stub.putItem({
+      id,
+      collection: "inbox",
+      tags: ["missingblob"],
+      metadata: {
+        from: "owner@example.com",
+        forwarded_from: null,
+        subject: "Missing inline blob",
+        date: "2026-06-15T12:00:00.000Z",
+        attachments: [
+          {
+            index: 0,
+            filename: "gone.ics",
+            content_type: "text/calendar",
+            size: 128,
+          },
+        ],
+      },
+      summary: null,
+      messageIdHmac: `hmac-missing-blob-${seq}`,
+      attachmentCount: 1,
+      createdAt: Date.now(),
+      body: sealed,
+    });
+    expect(put.ok).toBe(true);
+
+    const readRes = await callTool("inbox_read", { ids: [id] });
+    expect(readRes.rpc.result?.isError).toBeUndefined();
+    const items = readRes.payload.items as Array<{
+      inline_attachments: unknown[];
+      downloadable_attachments: unknown[];
+    }>;
+    expect(items).toHaveLength(1);
+    expect(items[0].inline_attachments).toEqual([]);
+    expect(items[0].downloadable_attachments).toEqual([]);
+  });
+});

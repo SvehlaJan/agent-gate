@@ -17,7 +17,7 @@
 ## Engineering Rules
 
 - **KISS:** `postal-mime` is the only runtime dependency; 4 lean SQLite tables (`items`, `item_bodies`, `access_requests`, `config`) + R2 blobs behind a tiny `BlobStore` interface (`src/blobs.ts`); config is 5 `[vars]` plus secrets and the `BLOBS` R2 binding; no speculative abstractions (add a plugin interface only when a second gated tool exists).
-- **Tests first** for crypto, sender verification, routing/tags and the approval state machine. Use `@cloudflare/vitest-pool-workers`; 600k-iteration PBKDF2 tests run in a separate Node suite.
+- **Tests first** for crypto, sender verification, routing/tags and the approval state machine. Use `@cloudflare/vitest-plugin`; 600k-iteration PBKDF2 tests run in a separate Node suite.
 - **Real-deploy checks** at the end of each phase (Miniflare doesn't reproduce eviction or Email Routing headers).
 - **Changing behaviour:** update ARCHITECTURE.md in the same change; add an ADR in `docs/adr/` only for hard-to-reverse trade-offs.
 - Keep `git config core.hooksPath .githooks` so `private/.leak-patterns` is enforced.

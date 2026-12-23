@@ -51,6 +51,27 @@ describe("base64url", () => {
     expect(() => fromBase64Url("a")).toThrow(); // length % 4 === 1
     expect(() => fromBase64Url("abcde")).toThrow(); // length % 4 === 1
   });
+
+  it("rejects non-canonical unused trailing bits in base64url strings", () => {
+    // Valid canonical encodings
+    expect(fromBase64Url("AA")).toEqual(new Uint8Array([0]));
+    expect(fromBase64Url("AQ")).toEqual(new Uint8Array([1]));
+    expect(fromBase64Url("AAA")).toEqual(new Uint8Array([0, 0]));
+    expect(fromBase64Url("AAE")).toEqual(new Uint8Array([0, 1]));
+
+    // rem === 2: bottom 4 bits must be 0
+    expect(() => fromBase64Url("AB")).toThrow();
+    expect(() => fromBase64Url("AP")).toThrow();
+    expect(() => fromBase64Url("AR")).toThrow();
+    expect(() => fromBase64Url("__")).toThrow();
+
+    // rem === 3: bottom 2 bits must be 0
+    expect(() => fromBase64Url("AAB")).toThrow();
+    expect(() => fromBase64Url("AAC")).toThrow();
+    expect(() => fromBase64Url("AAD")).toThrow();
+    expect(() => fromBase64Url("AAF")).toThrow();
+    expect(() => fromBase64Url("___")).toThrow();
+  });
 });
 
 describe("generateUuidV7", () => {

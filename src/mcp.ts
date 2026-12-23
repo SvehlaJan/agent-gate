@@ -1016,6 +1016,7 @@ export async function handleMcp(
 
       for (const cand of item.inline_candidates) {
         let inlined = false;
+        let blobMissing = false;
 
         if (
           cand.size >= 0 &&
@@ -1026,7 +1027,9 @@ export async function handleMcp(
           const ciphertext = await blobStore.get(cand.blob_key);
           blobMs += Date.now() - blobStart;
 
-          if (ciphertext !== null) {
+          if (ciphertext === null) {
+            blobMissing = true;
+          } else {
             if (!inboxKey) {
               inboxKey = await importAesKey(config.inboxKeyBytes, ["decrypt"]);
             }
@@ -1066,7 +1069,7 @@ export async function handleMcp(
           }
         }
 
-        if (!inlined) {
+        if (!inlined && !blobMissing) {
           try {
             const minted = await doStub.mintDownloadToken({
               agentId,

@@ -832,6 +832,47 @@ describe("GateDO download tokens & Kill Switch", () => {
     });
   });
 
+  it("resolves getConfig() before inserting token or scheduling keepalive in mintDownloadToken", async () => {
+    const stub = freshStub("tokens-config-first");
+    await stub.isAgentsEnabled();
+
+    await runInDurableObject(stub, async (instance, state) => {
+      const target = instance as unknown as {
+        cachedConfig: unknown;
+        getConfig: () => { publicBaseUrl: string };
+        downloadTokens: Map<string, unknown>;
+      };
+      const origWaitUntil = state.waitUntil.bind(state);
+      let waitUntilCalls = 0;
+      state.waitUntil = (p: Promise<unknown>) => {
+        waitUntilCalls++;
+        return origWaitUntil(p);
+      };
+      target.cachedConfig = null;
+      target.getConfig = () => {
+        throw new Error("Simulated config failure");
+      };
+
+      await expect(
+        instance.mintDownloadToken({
+          agentId: "agent-alpha",
+          collection: "inbox",
+          blobKey: "inbox/item-1/0",
+          itemKey: null,
+          iv: "JJJJJJJJJJJJJJJJ",
+          itemId: "item-1",
+          attIndex: 0,
+          filename: "fail.pdf",
+          contentType: "application/pdf",
+          size: 100,
+        }),
+      ).rejects.toThrow("Simulated config failure");
+
+      expect(target.downloadTokens.size).toBe(0);
+      expect(waitUntilCalls).toBe(0);
+    });
+  });
+
   it("refuses mintDownloadToken and inboxRead while agents_enabled is false", async () => {
     const stub = freshStub("kill-switch-mint");
     await stub.setAgentsEnabled(false);

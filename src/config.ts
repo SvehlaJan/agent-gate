@@ -48,7 +48,19 @@ export const LIMITS = {
 
 const DEFAULT_TELEGRAM_API_BASE = "https://api.telegram.org";
 const DEFAULT_DO_LOCATION_HINT: DurableObjectLocationHint = "weur";
+const VALID_DO_LOCATION_HINTS = new Set<string>([
+  "wnam",
+  "enam",
+  "sam",
+  "weur",
+  "eeur",
+  "apac",
+  "oc",
+  "afr",
+  "me",
+]);
 const FORBIDDEN_AGENT_IDS = new Set(["__proto__", "constructor", "prototype"]);
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
 
@@ -119,17 +131,25 @@ function parseAgentTokens(raw: string | undefined): Map<string, string> {
     throw new Error("Invalid AGENT_TOKENS_JSON: must define at least one agent");
   }
   const tokens = new Map<string, string>();
+  const seenTokens = new Set<string>();
   for (const [agentId, token] of entries) {
     if (
       !agentId.trim() ||
+      agentId !== agentId.trim() ||
+      CONTROL_CHAR_RE.test(agentId) ||
       FORBIDDEN_AGENT_IDS.has(agentId) ||
       typeof token !== "string" ||
-      !token.trim()
+      !token.trim() ||
+      /\s/.test(token)
     ) {
       throw new Error(
         "Invalid AGENT_TOKENS_JSON: entries must map valid agent IDs to non-empty token strings",
       );
     }
+    if (seenTokens.has(token)) {
+      throw new Error("Invalid AGENT_TOKENS_JSON: duplicate token");
+    }
+    seenTokens.add(token);
     tokens.set(agentId, token);
   }
   return tokens;
@@ -180,6 +200,11 @@ export function parseConfig(env: Env): AppConfig {
     env.PUBLIC_BASE_URL ?? "",
     "PUBLIC_BASE_URL",
   );
+  if (publicUrl.pathname !== "/") {
+    throw new Error(
+      "Invalid PUBLIC_BASE_URL: must not include a non-root path",
+    );
+  }
   const publicBaseUrl = publicUrl.origin;
 
   const telegramUrl = parseHttpsOrLoopbackUrl(
@@ -189,8 +214,14 @@ export function parseConfig(env: Env): AppConfig {
   const telegramPath = telegramUrl.pathname.replace(/\/+$/, "");
   const telegramApiBase = `${telegramUrl.origin}${telegramPath}`;
 
-  const doLocationHint = (env.DO_LOCATION_HINT?.trim() ||
-    DEFAULT_DO_LOCATION_HINT) as DurableObjectLocationHint;
+  const rawLocationHint =
+    env.DO_LOCATION_HINT?.trim() || DEFAULT_DO_LOCATION_HINT;
+  if (!VALID_DO_LOCATION_HINTS.has(rawLocationHint)) {
+    throw new Error(
+      `Invalid DO_LOCATION_HINT: expected one of ${[...VALID_DO_LOCATION_HINTS].join(", ")}`,
+    );
+  }
+  const doLocationHint = rawLocationHint as DurableObjectLocationHint;
 
   const maxRawEmailBytes = parseMaxRawEmailBytes(env.MAX_RAW_EMAIL_BYTES);
   const notifyOnErrors = parseBoolVar(

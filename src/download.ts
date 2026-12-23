@@ -136,7 +136,26 @@ export async function handleDownload(
   const { meta } = claim;
   const blobStore = new R2BlobStore(env.BLOBS);
   const blobStart = Date.now();
-  const ciphertext = await blobStore.get(meta.blobKey);
+  let ciphertext: Uint8Array | null;
+  try {
+    ciphertext = await blobStore.get(meta.blobKey);
+  } catch {
+    const blobMs = Date.now() - blobStart;
+    logEvent(config, {
+      traceId,
+      event: "attachment.download",
+      outcome: "reject",
+      errorCode: "blob_get_failed",
+      agentId: meta.agentId,
+      itemId: meta.itemId,
+      collection: meta.collection,
+      blobMs,
+      status: 500,
+      ipTag,
+      durationMs: Date.now() - startedAt,
+    });
+    return jsonError("Internal server error", traceId, 500);
+  }
   const blobMs = Date.now() - blobStart;
 
   if (ciphertext === null) {
@@ -175,6 +194,21 @@ export async function handleDownload(
       part: `att:${meta.attIndex}`,
     });
     plaintext = await openBytes(key, fromBase64Url(meta.iv), ciphertext, aad);
+  } catch {
+    logEvent(config, {
+      traceId,
+      event: "attachment.download",
+      outcome: "reject",
+      errorCode: "decrypt_failed",
+      agentId: meta.agentId,
+      itemId: meta.itemId,
+      collection: meta.collection,
+      blobMs,
+      status: 500,
+      ipTag,
+      durationMs: Date.now() - startedAt,
+    });
+    return jsonError("Internal server error", traceId, 500);
   } finally {
     vaultItemKeyBytes?.fill(0);
   }

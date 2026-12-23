@@ -25,12 +25,29 @@ export function toBase64Url(bytes: Uint8Array): string {
   return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
+function base64UrlIndex(ch: string): number {
+  const c = ch.charCodeAt(0);
+  if (c >= 65 && c <= 90) return c - 65; // A-Z
+  if (c >= 97 && c <= 122) return c - 71; // a-z
+  if (c >= 48 && c <= 57) return c + 4; // 0-9
+  if (ch === "-") return 62;
+  if (ch === "_") return 63;
+  return -1;
+}
+
 export function fromBase64Url(s: string): Uint8Array {
   if (typeof s !== "string" || !BASE64URL_RE.test(s) || s.length % 4 === 1) {
     throw new Error("Invalid base64url string");
   }
   if (s.length === 0) return new Uint8Array(0);
-  const padLen = (4 - (s.length % 4)) % 4;
+  const rem = s.length % 4;
+  if (rem === 2 && (base64UrlIndex(s[s.length - 1]) & 0x0f) !== 0) {
+    throw new Error("Invalid base64url string");
+  }
+  if (rem === 3 && (base64UrlIndex(s[s.length - 1]) & 0x03) !== 0) {
+    throw new Error("Invalid base64url string");
+  }
+  const padLen = (4 - rem) % 4;
   const padded = s.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat(padLen);
   const binary = atob(padded);
   const out = new Uint8Array(binary.length);

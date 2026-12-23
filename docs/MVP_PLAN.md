@@ -22,7 +22,7 @@ Confirmed on live Cloudflare Email Routing: Cloudflare's `Authentication-Results
 **Goal:** forward a newsletter, a calendar invite (`.ics`) and an eshop receipt with a PDF to `inbox+jobs@` / `inbox+shopping@` → an agent discovers tags (`tags_list`), filters (`inbox_list`), reads text + inline `.ics`, and downloads the PDF via a single-use `/d/:token` URL.
 
 **Deliverables**
-- `package.json`: runtime `postal-mime` only; devDependencies `wrangler`, `typescript`, `vitest`, `@cloudflare/vitest-pool-workers`.
+- `package.json`: runtime `postal-mime` only; devDependencies `wrangler`, `typescript`, `vitest`, `@cloudflare/vitest-plugin`.
 - `wrangler.toml` with generic defaults (§12): DO binding, `new_sqlite_classes`, `BLOBS` R2 binding, `invocation_logs = false`.
 - `src/index.ts`: `fetch` + `email` entry points and the router (including `GET /d/:token` and Worker-side inline attachment decryption).
 - `src/config.ts` (§12, §13), `src/log.ts` (§11).

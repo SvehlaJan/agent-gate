@@ -1420,4 +1420,158 @@ describe("handleEmail (Task 6)", () => {
     expect(fetchFn).toHaveBeenCalledTimes(1);
     expect(bodyCancelled).toBe(true);
   });
+
+  it("rejects synchronously without throwing when GATE_DO binding init fails", async () => {
+    const badEnv = makeTestEnv({
+      GATE_DO: {
+        idFromName() {
+          throw new Error("Simulated DO binding failure");
+        },
+      } as unknown as Env["GATE_DO"],
+    });
+    const rawBytes = encoder.encode("From: owner@example.com\r\n\r\nBody");
+    const { message, getRejected } = makeMockMessage({
+      to: "inbox@example.com",
+      rawBytes,
+    });
+
+    await expect(handleEmail(message, badEnv, makeCtx())).resolves.toBeUndefined();
+    expect(getRejected()).toBe("Message rejected");
+    expect(loggedLines[0].errorCode).toBe("internal_error");
+  });
+
+  it("trims Telegram alert credentials, skips whitespace-only ones, and passes 5s AbortSignal", async () => {
+    const doStub = freshStub("tg-trim-timeout");
+
+    // 1. Whitespace-only token/chatId skips alert fetch entirely
+    const wsEnv = makeTestEnv({
+      NOTIFY_ON_ERRORS: "true",
+      TELEGRAM_BOT_TOKEN: "   ",
+      TELEGRAM_CHAT_ID: " 12345 ",
+    });
+    const fetchSkipped = vi.fn(async () => new Response('{"ok":true}', { status: 200 }));
+    const m1 = makeMockMessage({
+      to: "vault@example.com",
+      rawBytes: encoder.encode(
+        [...makeAuthHeaders({ to: "vault@example.com" }), "", "Body"].join("\r\n"),
+      ),
+    });
+    await handleEmail(m1.message, wsEnv, makeCtx(), {
+      fetchFn: fetchSkipped as unknown as typeof fetch,
+      doStub,
+    });
+    expect(m1.getRejected()).toBe("Message rejected");
+    expect(fetchSkipped).not.toHaveBeenCalled();
+
+    // 2. Padded valid token/chatId uses trimmed values and passes AbortSignal
+    const trimEnv = makeTestEnv({
+      NOTIFY_ON_ERRORS: "true",
+      TELEGRAM_BOT_TOKEN: "  bot-tok-123  ",
+      TELEGRAM_CHAT_ID: "  -100999  ",
+    });
+    const doStub2 = freshStub("tg-trim-send");
+    let capturedUrl = "";
+    let capturedInit: RequestInit | undefined;
+    const fetchSent = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      capturedUrl = String(input);
+      capturedInit = init;
+      return new Response('{"ok":true}', { status: 200 });
+    });
+    const m2 = makeMockMessage({
+      to: "vault@example.com",
+      rawBytes: encoder.encode(
+        [...makeAuthHeaders({ to: "vault@example.com" }), "", "Body"].join("\r\n"),
+      ),
+    });
+    await handleEmail(m2.message, trimEnv, makeCtx(), {
+      fetchFn: fetchSent as unknown as typeof fetch,
+      doStub: doStub2,
+    });
+    expect(fetchSent).toHaveBeenCalledTimes(1);
+    expect(capturedUrl).toContain("/botbot-tok-123/sendMessage");
+    const parsedBody = JSON.parse(String(capturedInit?.body)) as { chat_id: string };
+    expect(parsedBody.chat_id).toBe("-100999");
+    expect(capturedInit?.signal).toBeInstanceOf(AbortSignal);
+  });
+
+  it("normalizes email.date to ISO-8601 and falls back to createdAt ISO on invalid dates", async () => {
+    const testEnv = makeTestEnv();
+    const doStub = freshStub("date-normalize");
+    const blobs = new MemoryBlobStore();
+    const inboxKey = await importAesKey(decodeBase64(testEnv.INBOX_KEY), ["decrypt"]);
+
+    // 1. Valid RFC 2822 date
+    const validRaw = encoder.encode(
+      [
+        ...makeAuthHeaders({
+          to: "inbox@example.com",
+          messageId: "<date-valid@example.com>",
+          date: "Tue, 01 Dec 2026 10:30:45 +0200",
+        }),
+        "",
+        "Hello valid date",
+      ].join("\r\n"),
+    );
+    const m1 = makeMockMessage({ to: "inbox@example.com", rawBytes: validRaw });
+    await handleEmail(m1.message, testEnv, makeCtx(), { blobStore: blobs, doStub });
+    expect(m1.getRejected()).toBeNull();
+
+    // 2. Unparseable Date header
+    const invalidRaw = encoder.encode(
+      [
+        ...makeAuthHeaders({
+          to: "inbox@example.com",
+          messageId: "<date-invalid@example.com>",
+          date: "not-a-real-date",
+        }),
+        "",
+        "Hello invalid date",
+      ].join("\r\n"),
+    );
+    const m2 = makeMockMessage({ to: "inbox@example.com", rawBytes: invalidRaw });
+    await handleEmail(m2.message, testEnv, makeCtx(), { blobStore: blobs, doStub });
+    expect(m2.getRejected()).toBeNull();
+
+    const stored = await runInDurableObject(doStub, async (_instance, state) => {
+      const items = state.storage.sql
+        .exec<{
+          id: string;
+          created_at: number;
+          metadata_json: string;
+        }>("SELECT id, created_at, metadata_json FROM items ORDER BY id ASC")
+        .toArray();
+      const bodies = state.storage.sql
+        .exec<{ item_id: string; body_json: string }>(
+          "SELECT item_id, body_json FROM item_bodies",
+        )
+        .toArray();
+      return { items, bodies };
+    });
+
+    expect(stored.items).toHaveLength(2);
+    const bodyMap = new Map(stored.bodies.map((b) => [b.item_id, b.body_json]));
+
+    const meta1 = JSON.parse(stored.items[0].metadata_json) as ItemMetadata;
+    const content1 = JSON.parse(
+      await openInboxBody(
+        inboxKey,
+        stored.items[0].id,
+        JSON.parse(bodyMap.get(stored.items[0].id)!) as SealedBodyEnvelope,
+      ),
+    ) as ItemContent;
+    expect(meta1.date).toBe("2026-12-01T08:30:45.000Z");
+    expect(content1.headers.date).toBe("2026-12-01T08:30:45.000Z");
+
+    const meta2 = JSON.parse(stored.items[1].metadata_json) as ItemMetadata;
+    const content2 = JSON.parse(
+      await openInboxBody(
+        inboxKey,
+        stored.items[1].id,
+        JSON.parse(bodyMap.get(stored.items[1].id)!) as SealedBodyEnvelope,
+      ),
+    ) as ItemContent;
+    const expectedFallback = new Date(stored.items[1].created_at).toISOString();
+    expect(meta2.date).toBe(expectedFallback);
+    expect(content2.headers.date).toBe(expectedFallback);
+  });
 });

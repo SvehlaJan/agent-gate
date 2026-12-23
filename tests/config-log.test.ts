@@ -113,8 +113,31 @@ describe("parseConfig", () => {
       parseConfig(baseEnv({ PUBLIC_BASE_URL: "http://gate.example.com" })),
     ).toThrow(/PUBLIC_BASE_URL/i);
     expect(() =>
+      parseConfig(baseEnv({ PUBLIC_BASE_URL: "https://gate.example.com/subpath" })),
+    ).toThrow(/PUBLIC_BASE_URL/i);
+    expect(() =>
+      parseConfig(baseEnv({ PUBLIC_BASE_URL: "https://gate.example.com/a/b/" })),
+    ).toThrow(/PUBLIC_BASE_URL/i);
+    expect(() =>
       parseConfig(baseEnv({ PUBLIC_BASE_URL: "not-a-url" })),
     ).toThrow(/PUBLIC_BASE_URL/i);
+  });
+
+  it("validates DO_LOCATION_HINT against Cloudflare's allowed set", () => {
+    for (const valid of ["wnam", "enam", "sam", "weur", "eeur", "apac", "oc", "afr", "me"]) {
+      expect(
+        parseConfig(baseEnv({ DO_LOCATION_HINT: valid })).doLocationHint,
+      ).toBe(valid);
+    }
+    expect(parseConfig(baseEnv({ DO_LOCATION_HINT: "" })).doLocationHint).toBe(
+      "weur",
+    );
+    expect(() =>
+      parseConfig(baseEnv({ DO_LOCATION_HINT: "eu-west-1" })),
+    ).toThrow(/DO_LOCATION_HINT/i);
+    expect(() =>
+      parseConfig(baseEnv({ DO_LOCATION_HINT: "mars" })),
+    ).toThrow(/DO_LOCATION_HINT/i);
   });
 
   it("rejects invalid MAX_RAW_EMAIL_BYTES", () => {
@@ -149,6 +172,15 @@ describe("parseConfig", () => {
       '{"agent-a": 123}',
       '{"": "tok"}',
       '{"__proto__": "tok"}',
+      '{" agent-a": "tok"}',
+      '{"agent-a ": "tok"}',
+      '{"agent\\na": "tok"}',
+      '{"agent\\u0000a": "tok"}',
+      '{"agent\\u007fa": "tok"}',
+      '{"agent-a": "tok with space"}',
+      '{"agent-a": "tok\\t1"}',
+      '{"agent-a": "tok\\n1"}',
+      '{"agent-a": "shared-token", "agent-b": "shared-token"}',
     ]) {
       expect(() =>
         parseConfig(baseEnv({ AGENT_TOKENS_JSON: bad })),

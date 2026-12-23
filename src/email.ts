@@ -138,11 +138,9 @@ async function alertPostAuthError(
   errorCode: string,
   sizes: ErrorSizes,
 ): Promise<void> {
-  if (
-    !config.notifyOnErrors ||
-    !config.telegramBotToken ||
-    !config.telegramChatId
-  ) {
+  const botToken = config.telegramBotToken.trim();
+  const chatId = config.telegramChatId.trim();
+  if (!config.notifyOnErrors || !botToken || !chatId) {
     return;
   }
   try {
@@ -160,15 +158,16 @@ async function alertPostAuthError(
       parts.push(`attachmentBytes=${sizes.attachmentBytes}`);
     }
 
-    const url = `${config.telegramApiBase}/bot${config.telegramBotToken}/sendMessage`;
+    const url = `${config.telegramApiBase}/bot${botToken}/sendMessage`;
     const res = await fetchFn(url, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        chat_id: config.telegramChatId,
+        chat_id: chatId,
         text: parts.join(" "),
         link_preview_options: { is_disabled: true },
       }),
+      signal: AbortSignal.timeout(5000),
     });
     await res.body?.cancel().catch(() => {});
   } catch {
@@ -207,13 +206,9 @@ export async function handleEmail(
     return;
   }
 
-  const blobStore = deps?.blobStore ?? new R2BlobStore(env.BLOBS);
   const fetchFn = deps?.fetchFn ?? fetch;
-  const doStub =
-    deps?.doStub ??
-    (env.GATE_DO.get(env.GATE_DO.idFromName("gate"), {
-      locationHint: config.doLocationHint,
-    }) as DurableObjectStub<GateDO>);
+  let blobStore: BlobStore | undefined;
+  let doStub: DurableObjectStub<GateDO> | undefined;
 
   let activeReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
   const uploadedKeys: string[] = [];
@@ -265,10 +260,19 @@ export async function handleEmail(
       ...sizes,
       durationMs: Date.now() - startedAt,
     });
-    await alertPostAuthError(config, doStub, fetchFn, errorCode, sizes);
+    if (doStub) {
+      await alertPostAuthError(config, doStub, fetchFn, errorCode, sizes);
+    }
   };
 
   try {
+    blobStore = deps?.blobStore ?? new R2BlobStore(env.BLOBS);
+    doStub =
+      deps?.doStub ??
+      (env.GATE_DO.get(env.GATE_DO.idFromName("gate"), {
+        locationHint: config.doLocationHint,
+      }) as DurableObjectStub<GateDO>);
+
     // Step 1: Stream <= 64 KB headers and verify by header position (pre-auth; NO Telegram alert).
     let headerResult: Awaited<ReturnType<typeof readHeaderBlock>> | null =
       await readHeaderBlock(message.raw, LIMITS.HEADER_BYTES);
@@ -465,7 +469,11 @@ export async function handleEmail(
     email.attachments.length = 0;
 
     const createdAt = Date.now();
-    const dateStr = email.date ?? new Date(createdAt).toISOString();
+    const parsedDateMs =
+      typeof email.date === "string" ? Date.parse(email.date) : Number.NaN;
+    const dateStr = Number.isFinite(parsedDateMs)
+      ? new Date(parsedDateMs).toISOString()
+      : new Date(createdAt).toISOString();
     const forwardedFrom = extractForwardedFrom(email.text, email.html);
 
     const descriptors: AttachmentDescriptor[] = kept.map((att) => ({
@@ -612,7 +620,7 @@ export async function handleEmail(
       message.setReject(GENERIC_REJECT);
     }
     await cancelActiveReader();
-    if (uploadedKeys.length > 0) {
+    if (blobStore && uploadedKeys.length > 0) {
       await rollbackBlobs(blobStore, uploadedKeys);
     }
     logEvent(config, {
@@ -624,7 +632,7 @@ export async function handleEmail(
       ...latestSizes,
       durationMs: Date.now() - startedAt,
     });
-    if (postAuth) {
+    if (postAuth && doStub) {
       await alertPostAuthError(
         config,
         doStub,
