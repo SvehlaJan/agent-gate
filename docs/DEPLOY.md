@@ -40,6 +40,7 @@ class_name = "GateDO"
 [[r2_buckets]]
 binding = "BLOBS"
 bucket_name = "your-agent-gate-blobs"
+jurisdiction = "eu"   # must match the bucket's jurisdiction; omitting creates a default-jurisdiction bucket
 
 [[migrations]]
 tag = "v1"

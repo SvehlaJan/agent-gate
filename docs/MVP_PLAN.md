@@ -5,8 +5,8 @@ Build the thinnest end-to-end path first, deploy it, use it, and harden where re
 | Phase | Scope | Key verification milestone | Status |
 |---|---|---|---|
 | **Phase 0** | Live Cloudflare Email Routing & CPU spike | Spoof bypass reproduced; header order & CPU measured | ✅ Done (2026-12-22) |
-| **Phase 1** | Walking skeleton (`inbox` + R2 attachments + MCP + `/d/:token`) | Real newsletter, `.ics`, PDF & 8–10 MB benchmark read by agents | Next |
-| **Phase 2** | Zero-knowledge `vault` (`/setup`, `/approve/:id`, Telegram, long-poll) | Phone unlock → pick PDF invoice → agent downloads once; 4-min keepalive check | Planned |
+| **Phase 1** | Walking skeleton (`inbox` + R2 attachments + MCP + `/d/:token`) | Real newsletter, `.ics`, PDF & 8–10 MB benchmark read by agents | ✅ Done (2026-12-23) |
+| **Phase 2** | Zero-knowledge `vault` (`/setup`, `/approve/:id`, Telegram, long-poll) | Phone unlock → pick PDF invoice → agent downloads once; 4-min keepalive check | Next |
 | **Phase 3** | Operations (`/items`, Kill Switch, throttled error alerts) | Delete-order verified; Kill Switch wakes waits & revokes live URLs | Planned |
 
 ---
@@ -17,7 +17,7 @@ Confirmed on live Cloudflare Email Routing: Cloudflare's `Authentication-Results
 
 ---
 
-## Phase 1: Walking skeleton (inbox + R2 attachments end to end)
+## Phase 1: Walking skeleton ✅ (done 2026-12-23)
 
 **Goal:** forward a newsletter, a calendar invite (`.ics`) and an eshop receipt with a PDF to `inbox+jobs@` / `inbox+shopping@` → an agent discovers tags (`tags_list`), filters (`inbox_list`), reads text + inline `.ics`, and downloads the PDF via a single-use `/d/:token` URL.
 
