@@ -1,0 +1,434 @@
+import { describe, expect, it } from "vitest";
+import { routeRecipient } from "../src/ingest/route";
+import {
+  extractForwardedFrom,
+  isInlineTextAttachment,
+  sanitizeAttachmentFilename,
+  shouldKeepAttachment,
+} from "../src/ingest/forward";
+import { LIMITS } from "../src/config";
+
+describe("routeRecipient", () => {
+  it("routes bare inbox and vault addresses", () => {
+    expect(routeRecipient("inbox@example.com")).toEqual({
+      ok: true,
+      collection: "inbox",
+      tags: [],
+    });
+    expect(routeRecipient("vault@example.com")).toEqual({
+      ok: true,
+      collection: "vault",
+      tags: [],
+    });
+    expect(routeRecipient("INBOX@EXAMPLE.COM")).toEqual({
+      ok: true,
+      collection: "inbox",
+      tags: [],
+    });
+  });
+
+  it("lowercases and deduplicates tags preserving first-seen order", () => {
+    expect(routeRecipient("VAULT+Tax+Invoice+tax@example.com")).toEqual({
+      ok: true,
+      collection: "vault",
+      tags: ["tax", "invoice"],
+    });
+    expect(routeRecipient("inbox+2026-q1+a+b+c+d+a@example.com")).toEqual({
+      ok: true,
+      collection: "inbox",
+      tags: ["2026-q1", "a", "b", "c", "d"],
+    });
+  });
+
+  it("accepts tags up to 32 chars and exactly 5 unique tags", () => {
+    const tag32 = "a".repeat(32);
+    expect(routeRecipient(`inbox+${tag32}@example.com`)).toEqual({
+      ok: true,
+      collection: "inbox",
+      tags: [tag32],
+    });
+    expect(routeRecipient("vault+t1+t2+t3+t4+t5@example.com")).toEqual({
+      ok: true,
+      collection: "vault",
+      tags: ["t1", "t2", "t3", "t4", "t5"],
+    });
+  });
+
+  it("rejects unknown collections", () => {
+    expect(routeRecipient("other@example.com")).toEqual({
+      ok: false,
+      errorCode: "unknown_collection",
+    });
+    expect(routeRecipient("archive+tax@example.com")).toEqual({
+      ok: false,
+      errorCode: "unknown_collection",
+    });
+    expect(routeRecipient("+tax@example.com")).toEqual({
+      ok: false,
+      errorCode: "unknown_collection",
+    });
+  });
+
+  it("rejects invalid tags", () => {
+    expect(routeRecipient("inbox+bad_tag@example.com")).toEqual({
+      ok: false,
+      errorCode: "invalid_tag",
+    });
+    expect(routeRecipient("inbox+@example.com")).toEqual({
+      ok: false,
+      errorCode: "invalid_tag",
+    });
+    expect(routeRecipient("inbox++tax@example.com")).toEqual({
+      ok: false,
+      errorCode: "invalid_tag",
+    });
+    expect(routeRecipient("inbox+tax.2026@example.com")).toEqual({
+      ok: false,
+      errorCode: "invalid_tag",
+    });
+    expect(routeRecipient(`inbox+${"x".repeat(33)}@example.com`)).toEqual({
+      ok: false,
+      errorCode: "invalid_tag",
+    });
+  });
+
+  it("rejects more than 5 unique tags", () => {
+    expect(routeRecipient("vault+t1+t2+t3+t4+t5+t6@example.com")).toEqual({
+      ok: false,
+      errorCode: "too_many_tags",
+    });
+  });
+
+  it("rejects malformed recipients", () => {
+    for (const bad of [
+      "",
+      "inbox",
+      "inbox@",
+      "@example.com",
+      "inbox@a@example.com",
+      "inbox @example.com",
+      " inbox@example.com",
+      "inbox@example.com ",
+      "inbox@example.com\n",
+      "inbox+a b@example.com",
+    ]) {
+      expect(routeRecipient(bad), bad).toEqual({
+        ok: false,
+        errorCode: "invalid_recipient",
+      });
+    }
+  });
+});
+
+describe("extractForwardedFrom", () => {
+  it("extracts From from Proton Mail forward block in text", () => {
+    const text = [
+      "FYI see below",
+      "",
+      "------- Forwarded Message -------",
+      "From: Acme Billing <billing@acme.example>",
+      "Date: On Tuesday, December 23rd, 2026 at 10:00 AM",
+      "Subject: Invoice #123",
+      "To: <owner@example.com>",
+    ].join("\r\n");
+
+    expect(extractForwardedFrom(text, null)).toBe(
+      "Acme Billing <billing@acme.example>",
+    );
+  });
+
+  it("extracts From from Gmail forward block in text", () => {
+    const text = [
+      "---------- Forwarded message ---------",
+      "From: Jane Doe <jane@example.org>",
+      "Date: Mon, Dec 22, 2026 at 3:14 PM",
+      "Subject: Contract",
+      "To: owner@example.com",
+    ].join("\n");
+
+    expect(extractForwardedFrom(text, null)).toBe(
+      "Jane Doe <jane@example.org>",
+    );
+  });
+
+  it("extracts From from Outlook forward block in text", () => {
+    const text = [
+      "Here you go.",
+      "",
+      "-----Original Message-----",
+      "From: Support Team <support@vendor.example>",
+      "Sent: Tuesday, December 23, 2026 9:00 AM",
+      "To: owner@example.com",
+      "Subject: Ticket update",
+    ].join("\r\n");
+
+    expect(extractForwardedFrom(text, null)).toBe(
+      "Support Team <support@vendor.example>",
+    );
+  });
+
+  it("falls back to tag-stripped html when text is null or lacks a forward marker", () => {
+    const html = `
+      <!DOCTYPE html>
+      <html>
+        <head><style>.x { color: red; }</style></head>
+        <body>
+          <div>---------- Forwarded message ---------</div>
+          <div><b>From:</b> Acme &amp; Co &lt;billing@acme.example&gt;</div>
+          <div>Date: Tue, 23 Dec 2026</div>
+        </body>
+      </html>
+    `;
+
+    expect(extractForwardedFrom(null, html)).toBe(
+      "Acme & Co <billing@acme.example>",
+    );
+    expect(extractForwardedFrom("Just a short note without marker.", html)).toBe(
+      "Acme & Co <billing@acme.example>",
+    );
+  });
+
+  it("handles html boilerplate before the forward marker", () => {
+    const boilerplate = `<style>${"a{color:#fff;}".repeat(300)}</style>`;
+    const html = `<html><head>${boilerplate}</head><body><p>------- Forwarded Message -------<br>From: Tax Office &lt;tax@gov.example&gt;<br>Subject: Receipt</p></body></html>`;
+
+    expect(extractForwardedFrom(undefined, html)).toBe(
+      "Tax Office <tax@gov.example>",
+    );
+  });
+
+  it("decodes numeric HTML entities without double-decoding", () => {
+    const html =
+      "<div>-----Original Message-----</div><div>From: O&#39;Reilly &amp;lt;test&amp;gt; &lt;info@oreilly.example&gt;</div>";
+
+    expect(extractForwardedFrom(null, html)).toBe(
+      "O'Reilly &lt;test&gt; <info@oreilly.example>",
+    );
+  });
+
+  it("returns null when not forwarded or marker has no From line", () => {
+    expect(extractForwardedFrom(null, null)).toBeNull();
+    expect(
+      extractForwardedFrom("Hello world\nFrom: not-a-forward@example.com", null),
+    ).toBeNull();
+    expect(
+      extractForwardedFrom("See the original message for details.", null),
+    ).toBeNull();
+  });
+
+  it("ignores forward markers well past the top prefix and bounds output length", () => {
+    const farText =
+      "x".repeat(3000) +
+      "\n---------- Forwarded message ---------\nFrom: late@example.com\n";
+    expect(extractForwardedFrom(farText, null)).toBeNull();
+
+    const longSender = `${"A".repeat(700)} <long@example.com>`;
+    const text = `---------- Forwarded message ---------\nFrom: ${longSender}\n`;
+    const result = extractForwardedFrom(text, null);
+    expect(result).not.toBeNull();
+    expect(result!.length).toBeLessThanOrEqual(500);
+  });
+});
+
+describe("shouldKeepAttachment", () => {
+  it("drops small inline images with contentId", () => {
+    for (const mimeType of [
+      "image/png",
+      "image/jpeg",
+      "image/gif",
+      "image/webp",
+    ]) {
+      expect(
+        shouldKeepAttachment({
+          mimeType,
+          disposition: "inline",
+          contentId: "<logo@cid>",
+          size: LIMITS.DROP_CID_IMAGE_BYTES - 1,
+        }),
+        mimeType,
+      ).toBe(false);
+    }
+  });
+
+  it("keeps inline cid images at or above 50 KB", () => {
+    expect(
+      shouldKeepAttachment({
+        mimeType: "image/png",
+        disposition: "inline",
+        contentId: "<photo@cid>",
+        size: LIMITS.DROP_CID_IMAGE_BYTES,
+      }),
+    ).toBe(true);
+  });
+
+  it("keeps inline images without contentId", () => {
+    expect(
+      shouldKeepAttachment({
+        mimeType: "image/png",
+        disposition: "inline",
+        contentId: undefined,
+        size: 100,
+      }),
+    ).toBe(true);
+    expect(
+      shouldKeepAttachment({
+        mimeType: "image/png",
+        disposition: "inline",
+        contentId: "   ",
+        size: 100,
+      }),
+    ).toBe(true);
+  });
+
+  it("keeps disposition=attachment even for small images with contentId", () => {
+    expect(
+      shouldKeepAttachment({
+        mimeType: "image/png",
+        disposition: "attachment",
+        contentId: "<img@cid>",
+        size: 100,
+      }),
+    ).toBe(true);
+  });
+
+  it("keeps pdf, calendar, and rfc822 regardless of disposition or contentId", () => {
+    for (const mimeType of [
+      "application/pdf",
+      "text/calendar",
+      "message/rfc822",
+    ]) {
+      expect(
+        shouldKeepAttachment({
+          mimeType,
+          disposition: "inline",
+          contentId: "<doc@cid>",
+          size: 512,
+        }),
+        mimeType,
+      ).toBe(true);
+    }
+  });
+});
+
+describe("isInlineTextAttachment", () => {
+  it("returns true for allowed text MIME types within 128 KB", () => {
+    for (const content_type of [
+      "text/calendar",
+      "text/calendar; charset=utf-8",
+      "text/plain",
+      "text/csv",
+      "application/json",
+      "text/xml",
+    ]) {
+      expect(
+        isInlineTextAttachment({
+          filename: "file.bin",
+          content_type,
+          size: LIMITS.INLINE_ATTACHMENT_BYTES,
+        }),
+        content_type,
+      ).toBe(true);
+    }
+  });
+
+  it("returns true for generic or empty MIME with allowed text extensions", () => {
+    for (const filename of [
+      "event.ICS",
+      "notes.txt",
+      "data.csv",
+      "payload.json",
+    ]) {
+      expect(
+        isInlineTextAttachment({
+          filename,
+          content_type: "application/octet-stream",
+          size: 100,
+        }),
+        filename,
+      ).toBe(true);
+      expect(
+        isInlineTextAttachment({
+          filename,
+          content_type: "",
+          size: 100,
+        }),
+        `${filename} (empty mime)`,
+      ).toBe(true);
+    }
+  });
+
+  it("returns false for binary MIME types even with text-like filename", () => {
+    expect(
+      isInlineTextAttachment({
+        filename: "fake.txt",
+        content_type: "application/pdf",
+        size: 100,
+      }),
+    ).toBe(false);
+    expect(
+      isInlineTextAttachment({
+        filename: "pic.png",
+        content_type: "image/png",
+        size: 100,
+      }),
+    ).toBe(false);
+  });
+
+  it("returns false when size exceeds 128 KB or is negative", () => {
+    expect(
+      isInlineTextAttachment({
+        filename: "big.txt",
+        content_type: "text/plain",
+        size: LIMITS.INLINE_ATTACHMENT_BYTES + 1,
+      }),
+    ).toBe(false);
+    expect(
+      isInlineTextAttachment({
+        filename: "neg.txt",
+        content_type: "text/plain",
+        size: -1,
+      }),
+    ).toBe(false);
+  });
+});
+
+describe("sanitizeAttachmentFilename", () => {
+  it("strips path prefixes and traversal", () => {
+    expect(sanitizeAttachmentFilename("../../etc/passwd", 0)).toBe("passwd");
+    expect(sanitizeAttachmentFilename("C:\\temp\\dir\\invoice.pdf", 1)).toBe(
+      "invoice.pdf",
+    );
+    expect(sanitizeAttachmentFilename("foo..bar.pdf", 0)).not.toContain("..");
+    expect(sanitizeAttachmentFilename("..", 2)).toBe("attachment-2.bin");
+  });
+
+  it("strips quotes, backslashes, CR/LF, control chars, and non-ASCII", () => {
+    const dirty = 're"port\\\r\n\x00\x1f\x7fcafé.pdf';
+    const clean = sanitizeAttachmentFilename(dirty, 0);
+    expect(clean).toMatch(/^[\x20-\x7e]+$/);
+    expect(clean).not.toContain('"');
+    expect(clean).not.toContain("\\");
+    expect(clean).not.toContain("\r");
+    expect(clean).not.toContain("\n");
+    expect(clean.endsWith(".pdf")).toBe(true);
+  });
+
+  it("caps length at 255 chars and preserves extension", () => {
+    const longWithExt = `${"a".repeat(300)}.pdf`;
+    const res1 = sanitizeAttachmentFilename(longWithExt, 0);
+    expect(res1.length).toBe(LIMITS.MAX_FILENAME_CHARS);
+    expect(res1.endsWith(".pdf")).toBe(true);
+
+    const longNoExt = "b".repeat(300);
+    const res2 = sanitizeAttachmentFilename(longNoExt, 0);
+    expect(res2.length).toBe(LIMITS.MAX_FILENAME_CHARS);
+  });
+
+  it("falls back to attachment-<idx>.bin when empty or unusable", () => {
+    expect(sanitizeAttachmentFilename(undefined, 0)).toBe("attachment-0.bin");
+    expect(sanitizeAttachmentFilename("", 3)).toBe("attachment-3.bin");
+    expect(sanitizeAttachmentFilename("   ", 4)).toBe("attachment-4.bin");
+    expect(sanitizeAttachmentFilename("...///...", 5)).toBe("attachment-5.bin");
+    expect(sanitizeAttachmentFilename("\r\n\x00", 6)).toBe("attachment-6.bin");
+  });
+});
