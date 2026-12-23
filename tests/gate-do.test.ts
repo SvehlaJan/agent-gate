@@ -416,6 +416,34 @@ describe("GateDO inboxList", () => {
     expect(newer.items.map((i) => i.id)).toEqual([id4, id3]);
     expect(newer.next_before).toBeNull();
   });
+
+  it("clamps limit against 0, negative, >100, and non-finite values (NaN/Infinity)", async () => {
+    const stub = freshStub("list-limit-clamp");
+    for (let i = 1; i <= 21; i++) {
+      const ts = 1_700_000_000_000 + i * 1000;
+      await stub.putItem(
+        await makeInboxItem({
+          id: generateUuidV7(ts),
+          createdAt: ts,
+        }),
+      );
+    }
+
+    expect((await stub.inboxList({ limit: 0 })).items).toHaveLength(1);
+    expect((await stub.inboxList({ limit: -5 })).items).toHaveLength(1);
+
+    const nanRes = await stub.inboxList({ limit: Number.NaN });
+    expect(nanRes.items).toHaveLength(LIMITS.INBOX_LIST_DEFAULT_LIMIT);
+    expect(nanRes.next_before).not.toBeNull();
+
+    const infRes = await stub.inboxList({ limit: Number.POSITIVE_INFINITY });
+    expect(infRes.items).toHaveLength(LIMITS.INBOX_LIST_DEFAULT_LIMIT);
+    expect(infRes.next_before).not.toBeNull();
+
+    const overRes = await stub.inboxList({ limit: 101 });
+    expect(overRes.items).toHaveLength(21);
+    expect(overRes.next_before).toBeNull();
+  });
 });
 
 describe("GateDO inboxRead", () => {
@@ -616,6 +644,66 @@ describe("GateDO inboxRead", () => {
       expect(tokens.size).toBe(0);
     });
   });
+
+  it("enforces LIMITS.INBOX_READ_MAX_IDS (20 passes, 21 throws RangeError)", async () => {
+    const stub = freshStub("read-max-ids");
+    const twenty = Array.from({ length: LIMITS.INBOX_READ_MAX_IDS }, (_, i) => `missing-${i}`);
+    const twentyRes = await stub.inboxRead({ agentId: "agent-alpha", ids: twenty });
+    expect(twentyRes.missing).toHaveLength(LIMITS.INBOX_READ_MAX_IDS);
+
+    const twentyOne = [...twenty, "missing-extra"];
+    await runInDurableObject(stub, async (instance) => {
+      await expect(
+        instance.inboxRead({ agentId: "agent-alpha", ids: twentyOne }),
+      ).rejects.toThrow(RangeError);
+    });
+  });
+
+  it("returns disabled and mints zero tokens if Kill Switch flips mid-inboxRead", async () => {
+    const stub = freshStub("read-kill-toctou");
+    const id = generateUuidV7(1_700_000_001_000);
+    await stub.putItem(
+      await makeInboxItem({
+        id,
+        attachments: [
+          {
+            index: 0,
+            filename: "secret.pdf",
+            content_type: "application/pdf",
+            size: 1000,
+            blob_key: `inbox/${id}/0`,
+            iv: "HHHHHHHHHHHHHHHH",
+          },
+        ],
+      }),
+    );
+
+    // Trigger Kill Switch deterministically after pre-check, during async await
+    await runInDurableObject(stub, async (instance) => {
+      const target = instance as unknown as {
+        getInboxKey: () => Promise<CryptoKey>;
+        downloadTokens: Map<string, unknown>;
+      };
+      const origGetInboxKey = target.getInboxKey.bind(instance);
+      target.getInboxKey = async () => {
+        const key = await origGetInboxKey();
+        await instance.setAgentsEnabled(false);
+        return key;
+      };
+
+      const res = await instance.inboxRead({ agentId: "agent-alpha", ids: [id] });
+      expect(res).toEqual({
+        disabled: true,
+        items: [],
+        missing: [],
+        truncated: [],
+      });
+      expect(target.downloadTokens.size).toBe(0);
+
+      await instance.setAgentsEnabled(true);
+      expect(target.downloadTokens.size).toBe(0);
+    });
+  });
 });
 
 describe("GateDO download tokens & Kill Switch", () => {
@@ -718,6 +806,45 @@ describe("GateDO download tokens & Kill Switch", () => {
       status: "not_found",
     });
   });
+
+  it("refuses mintDownloadToken and inboxRead while agents_enabled is false", async () => {
+    const stub = freshStub("kill-switch-mint");
+    await stub.setAgentsEnabled(false);
+
+    await runInDurableObject(stub, async (instance) => {
+      await expect(
+        instance.mintDownloadToken({
+          agentId: "agent-alpha",
+          collection: "inbox",
+          blobKey: "inbox/item-1/0",
+          itemKey: null,
+          iv: "IIIIIIIIIIIIIIII",
+          itemId: "item-1",
+          attIndex: 0,
+          filename: "blocked.pdf",
+          contentType: "application/pdf",
+          size: 100,
+        }),
+      ).rejects.toThrow("Agents are disabled");
+    });
+
+    const readRes = await stub.inboxRead({
+      agentId: "agent-alpha",
+      ids: ["some-id"],
+    });
+    expect(readRes).toEqual({
+      disabled: true,
+      items: [],
+      missing: [],
+      truncated: [],
+    });
+
+    await runInDurableObject(stub, async (instance) => {
+      const tokens = (instance as unknown as { downloadTokens: Map<string, unknown> })
+        .downloadTokens;
+      expect(tokens.size).toBe(0);
+    });
+  });
 });
 
 describe("GateDO shouldSendErrorAlert", () => {
@@ -733,5 +860,47 @@ describe("GateDO shouldSendErrorAlert", () => {
     expect(
       await stub.shouldSendErrorAlert("oversize_raw_email", t0 + 15 * 60_000),
     ).toBe(true);
+  });
+
+  it("runs lazy cleanup with real Date.now() on entry", async () => {
+    const stub = freshStub("alert-cleanup");
+    await stub.isAgentsEnabled();
+
+    await runInDurableObject(stub, async (_instance, state) => {
+      const now = Date.now();
+      state.storage.sql.exec(
+        "INSERT INTO access_requests (request_id, agent_id, reason, tags_json, include_html, status, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        "expired-req",
+        "agent-alpha",
+        "old",
+        "[]",
+        0,
+        "pending",
+        now - 20_000,
+        now - 1_000,
+      );
+      state.storage.sql.exec(
+        "INSERT INTO access_requests (request_id, agent_id, reason, tags_json, include_html, status, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        "live-req",
+        "agent-alpha",
+        "new",
+        "[]",
+        0,
+        "pending",
+        now,
+        now + 60_000,
+      );
+    });
+
+    // Pass an old synthetic nowMs to confirm cleanup uses real Date.now()
+    await stub.shouldSendErrorAlert("parse_error", 1_700_000_000_000);
+
+    await runInDurableObject(stub, async (_instance, state) => {
+      const ids = state.storage.sql
+        .exec<{ request_id: string }>("SELECT request_id FROM access_requests")
+        .toArray()
+        .map((r) => r.request_id);
+      expect(ids).toEqual(["live-req"]);
+    });
   });
 });

@@ -187,6 +187,7 @@ export interface InboxReadDoItem {
 }
 
 export interface InboxReadDoResult {
+  disabled?: boolean;
   items: InboxReadDoItem[];
   missing: string[];
   truncated: string[];

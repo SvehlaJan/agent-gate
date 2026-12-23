@@ -331,7 +331,10 @@ export class GateDO extends DurableObject<Env> {
   async inboxList(params: InboxListParams = {}): Promise<InboxListResult> {
     this.cleanup();
 
-    const rawLimit = params.limit ?? LIMITS.INBOX_LIST_DEFAULT_LIMIT;
+    const rawLimit =
+      typeof params.limit === "number" && Number.isFinite(params.limit)
+        ? params.limit
+        : LIMITS.INBOX_LIST_DEFAULT_LIMIT;
     const limit = Math.min(
       LIMITS.INBOX_LIST_MAX_LIMIT,
       Math.max(1, Math.trunc(rawLimit)),
@@ -427,6 +430,16 @@ export class GateDO extends DurableObject<Env> {
   }): Promise<InboxReadDoResult> {
     this.cleanup();
 
+    if (params.ids.length > LIMITS.INBOX_READ_MAX_IDS) {
+      throw new RangeError(
+        `Too many IDs: maximum is ${LIMITS.INBOX_READ_MAX_IDS}`,
+      );
+    }
+
+    if (!this.isAgentsEnabledSync()) {
+      return { disabled: true, items: [], missing: [], truncated: [] };
+    }
+
     const uniqueIds: string[] = [];
     const seen = new Set<string>();
     for (const id of params.ids) {
@@ -446,6 +459,12 @@ export class GateDO extends DurableObject<Env> {
 
     const inboxKey = await this.getInboxKey();
     let cumulativeBytes = 0;
+
+    interface StagedInboxItem {
+      item: InboxReadDoItem;
+      pendingDownloads: InlineCandidateAttachment[];
+    }
+    const staged: StagedInboxItem[] = [];
 
     for (const id of uniqueIds) {
       const rows = this.ctx.storage.sql
@@ -492,57 +511,75 @@ export class GateDO extends DurableObject<Env> {
       cumulativeBytes += itemBytes;
 
       const inlineCandidates: InlineCandidateAttachment[] = [];
-      const downloadableAttachments: DownloadableAttachment[] = [];
+      const pendingDownloads: InlineCandidateAttachment[] = [];
 
       for (const att of content.attachments) {
+        const descriptor: InlineCandidateAttachment = {
+          index: att.index,
+          filename: att.filename,
+          content_type: att.content_type,
+          size: att.size,
+          blob_key: att.blob_key,
+          iv: att.iv,
+        };
         if (isInlineTextAttachment(att)) {
-          inlineCandidates.push({
-            index: att.index,
-            filename: att.filename,
-            content_type: att.content_type,
-            size: att.size,
-            blob_key: att.blob_key,
-            iv: att.iv,
-          });
+          inlineCandidates.push(descriptor);
         } else {
-          const minted = this.mintDownloadTokenSync({
-            agentId: params.agentId,
-            collection: "inbox",
-            blobKey: att.blob_key,
-            itemKey: null,
-            iv: att.iv,
-            itemId: row.id,
-            attIndex: att.index,
-            filename: att.filename,
-            contentType: att.content_type,
-            size: att.size,
-          });
-          downloadableAttachments.push({
-            index: att.index,
-            filename: att.filename,
-            content_type: att.content_type,
-            size: att.size,
-            download_url: minted.download_url,
-            expires_in_seconds: minted.expires_in_seconds,
-            single_use: true,
-          });
+          pendingDownloads.push(descriptor);
         }
       }
 
-      items.push({
-        id: row.id,
-        created_at: row.created_at,
-        tags: JSON.parse(row.tags_json) as string[],
-        content: {
-          headers: content.headers,
-          forwarded_from: content.forwarded_from,
-          text: rawText,
-          html: deliveredHtml,
+      staged.push({
+        item: {
+          id: row.id,
+          created_at: row.created_at,
+          tags: JSON.parse(row.tags_json) as string[],
+          content: {
+            headers: content.headers,
+            forwarded_from: content.forwarded_from,
+            text: rawText,
+            html: deliveredHtml,
+          },
+          has_html: hasHtml,
+          inline_candidates: inlineCandidates,
+          downloadable_attachments: [],
         },
-        has_html: hasHtml,
-        inline_candidates: inlineCandidates,
-        downloadable_attachments: downloadableAttachments,
+        pendingDownloads,
       });
+    }
+
+    // Re-check Kill Switch synchronously after all awaits before minting any tokens
+    if (!this.isAgentsEnabledSync()) {
+      return { disabled: true, items: [], missing: [], truncated: [] };
+    }
+
+    for (const entry of staged) {
+      const downloadableAttachments: DownloadableAttachment[] = [];
+      for (const att of entry.pendingDownloads) {
+        const minted = this.mintDownloadTokenSync({
+          agentId: params.agentId,
+          collection: "inbox",
+          blobKey: att.blob_key,
+          itemKey: null,
+          iv: att.iv,
+          itemId: entry.item.id,
+          attIndex: att.index,
+          filename: att.filename,
+          contentType: att.content_type,
+          size: att.size,
+        });
+        downloadableAttachments.push({
+          index: att.index,
+          filename: att.filename,
+          content_type: att.content_type,
+          size: att.size,
+          download_url: minted.download_url,
+          expires_in_seconds: minted.expires_in_seconds,
+          single_use: true,
+        });
+      }
+      entry.item.downloadable_attachments = downloadableAttachments;
+      items.push(entry.item);
     }
 
     return { items, missing, truncated };
@@ -553,6 +590,9 @@ export class GateDO extends DurableObject<Env> {
     ttlMs?: number,
   ): Promise<{ token: string; download_url: string; expires_in_seconds: number }> {
     this.cleanup();
+    if (!this.isAgentsEnabledSync()) {
+      throw new Error("Agents are disabled");
+    }
     return this.mintDownloadTokenSync(meta, ttlMs);
   }
 
@@ -599,6 +639,7 @@ export class GateDO extends DurableObject<Env> {
     errorKey: string,
     nowMs: number = Date.now(),
   ): Promise<boolean> {
+    this.cleanup();
     for (const [key, sentAt] of this.errorAlertLastSent) {
       if (nowMs - sentAt >= LIMITS.ERROR_ALERT_THROTTLE_MS) {
         this.errorAlertLastSent.delete(key);
