@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Blocks commit messages that match private/.leak-patterns (pre-commit only sees the diff).
+set -euo pipefail
+
+patterns_file="private/.leak-patterns"
+[[ -f "$patterns_file" ]] || exit 0
+
+patterns="$(grep -Ev '^[[:space:]]*(#|$)' "$patterns_file" || true)"
+[[ -n "$patterns" ]] || exit 0
+
+if grep -v '^#' "$1" | grep -inE -f <(printf '%s\n' "$patterns") >/dev/null; then
+  echo "ERROR: Commit message contains a personal/leak pattern from $patterns_file:" >&2
+  grep -v '^#' "$1" | grep -inE -f <(printf '%s\n' "$patterns") >&2
+  exit 1
+fi
+exit 0

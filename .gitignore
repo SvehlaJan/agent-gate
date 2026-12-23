@@ -1,0 +1,9 @@
+node_modules/
+.wrangler/
+.dev.vars
+.env
+.env.*
+dist/
+.DS_Store
+private/
+wrangler.local.toml

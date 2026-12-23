@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+staged_files="$(git diff --cached --name-only --diff-filter=ACMRD)"
+
+if [[ -z "$staged_files" ]]; then
+  exit 0
+fi
+
+if echo "$staged_files" | grep -Eq '^(private(/|$)|\.dev\.vars$|wrangler\.local\.toml$|\.env(\.|$))'; then
+  echo "ERROR: Refusing to commit private or local secret/config paths to the public repo:" >&2
+  echo "$staged_files" | grep -E '^(private(/|$)|\.dev\.vars$|wrangler\.local\.toml$|\.env(\.|$))' >&2
+  exit 1
+fi
+
+patterns_file="private/.leak-patterns"
+if [[ -f "$patterns_file" ]]; then
+  tmp_patterns="$(mktemp)"
+  trap 'rm -f "$tmp_patterns"' EXIT
+
+  grep -Ev '^[[:space:]]*(#|$)' "$patterns_file" > "$tmp_patterns" || true
+
+  if [[ -s "$tmp_patterns" ]]; then
+    if echo "$staged_files" | grep -inEf "$tmp_patterns" >/dev/null; then
+      echo "ERROR: Staged filename matches a pattern in $patterns_file:" >&2
+      echo "$staged_files" | grep -inEf "$tmp_patterns" >&2
+      exit 1
+    fi
+
+    added_lines="$(git diff --cached --diff-filter=ACMR -U0 -- . | awk '/^(\+\+\+ |--- |diff --git |index |@@ )/{next} /^\+/{print substr($0, 2)}' || true)"
+    if [[ -n "$added_lines" ]] && echo "$added_lines" | grep -inEf "$tmp_patterns" >/dev/null; then
+      echo "ERROR: Staged diff contains a personal/leak pattern from $patterns_file:" >&2
+      echo "$added_lines" | grep -inEf "$tmp_patterns" >&2
+      exit 1
+    fi
+  fi
+fi
+
+exit 0

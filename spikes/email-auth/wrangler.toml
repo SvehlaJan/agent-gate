@@ -1,0 +1,11 @@
+# Throwaway spike: verifies what headers Cloudflare Email Routing hands an Email Worker.
+# Deploy from the trusted operator machine only (Deploy Boundary). Delete after the spike.
+name = "agent-gate-spike"
+main = "index.js"
+compatibility_date = "2026-11-28"
+workers_dev = false
+preview_urls = false
+
+[observability]
+enabled = true
+head_sampling_rate = 1
