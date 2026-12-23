@@ -216,6 +216,40 @@ describe("extractForwardedFrom", () => {
     ).toBeNull();
   });
 
+  it("drops unclosed style, script, and comment blocks truncated at prefix limit", () => {
+    const unclosedStyle =
+      "<div>hello</div><style>---------- Forwarded message ---------\nFrom: leak@example.com";
+    expect(extractForwardedFrom(null, unclosedStyle)).toBeNull();
+
+    const unclosedScript =
+      "<div>hello</div><script>---------- Forwarded message ---------\nFrom: leak@example.com";
+    expect(extractForwardedFrom(null, unclosedScript)).toBeNull();
+
+    const unclosedComment =
+      "<div>hello</div><!-- ---------- Forwarded message ---------\nFrom: leak@example.com";
+    expect(extractForwardedFrom(null, unclosedComment)).toBeNull();
+
+    const normalAfterClosed =
+      "<style>body{}</style><script>const x=1;</script><!-- note --><p>---------- Forwarded message ---------<br>From: real@example.com</p>";
+    expect(extractForwardedFrom(null, normalAfterClosed)).toBe(
+      "real@example.com",
+    );
+  });
+
+  it("handles adversarial repeated unclosed HTML delimiters in linear time", () => {
+    for (const payload of [
+      "<script>".repeat(2048),
+      "<style>".repeat(2048),
+      "<!--".repeat(4096),
+      "<".repeat(16384),
+      "<div>".repeat(3276),
+    ]) {
+      const start = Date.now();
+      expect(extractForwardedFrom(null, payload)).toBeNull();
+      expect(Date.now() - start).toBeLessThan(200);
+    }
+  });
+
   it("ignores forward markers well past the top prefix and bounds output length", () => {
     const farText =
       "x".repeat(3000) +
@@ -422,6 +456,18 @@ describe("sanitizeAttachmentFilename", () => {
     const longNoExt = "b".repeat(300);
     const res2 = sanitizeAttachmentFilename(longNoExt, 0);
     expect(res2.length).toBe(LIMITS.MAX_FILENAME_CHARS);
+
+    const stemEndsWithDot = `${"a".repeat(250)}.${"b".repeat(50)}.pdf`;
+    const res3 = sanitizeAttachmentFilename(stemEndsWithDot, 0);
+    expect(res3.length).toBeLessThanOrEqual(LIMITS.MAX_FILENAME_CHARS);
+    expect(res3).not.toContain("..");
+    expect(res3.endsWith(".pdf")).toBe(true);
+
+    const loneTrailingDot = `${"a".repeat(253)}.${"b".repeat(10)}.`;
+    const res4 = sanitizeAttachmentFilename(loneTrailingDot, 0);
+    expect(res4.length).toBeLessThanOrEqual(LIMITS.MAX_FILENAME_CHARS);
+    expect(res4).not.toContain("..");
+    expect(res4.endsWith(".")).toBe(false);
   });
 
   it("falls back to attachment-<idx>.bin when empty or unusable", () => {

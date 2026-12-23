@@ -44,15 +44,90 @@ function decodeHtmlEntities(input: string): string {
   );
 }
 
+function stripRawTagBlock(input: string, tagName: string): string {
+  const lower = input.toLowerCase();
+  const open = `<${tagName}`;
+  const close = `</${tagName}`;
+  let out = "";
+  let pos = 0;
+
+  while (pos < input.length) {
+    const start = lower.indexOf(open, pos);
+    if (start === -1) {
+      out += input.slice(pos);
+      break;
+    }
+
+    const next = lower[start + open.length];
+    if (next !== undefined && next !== ">" && next !== "/" && !/\s/.test(next)) {
+      out += input.slice(pos, start + open.length);
+      pos = start + open.length;
+      continue;
+    }
+
+    out += input.slice(pos, start);
+    if (next === undefined) {
+      break;
+    }
+
+    const openEnd = lower.indexOf(">", start + open.length);
+    if (openEnd === -1) {
+      break;
+    }
+
+    let searchPos = openEnd + 1;
+    let nextPos = input.length;
+    while (searchPos < input.length) {
+      const closeStart = lower.indexOf(close, searchPos);
+      if (closeStart === -1) {
+        break;
+      }
+      const closeEnd = lower.indexOf(">", closeStart + close.length);
+      if (closeEnd === -1) {
+        break;
+      }
+      const trailing = lower.slice(closeStart + close.length, closeEnd);
+      if (/^\s*$/.test(trailing)) {
+        nextPos = closeEnd + 1;
+        break;
+      }
+      searchPos = closeStart + close.length;
+    }
+    pos = nextPos;
+  }
+
+  return out;
+}
+
+function stripHtmlComments(input: string): string {
+  let out = "";
+  let pos = 0;
+
+  while (pos < input.length) {
+    const start = input.indexOf("<!--", pos);
+    if (start === -1) {
+      out += input.slice(pos);
+      break;
+    }
+    out += input.slice(pos, start);
+    const end = input.indexOf("-->", start + 4);
+    if (end === -1) {
+      break;
+    }
+    pos = end + 3;
+  }
+
+  return out;
+}
+
 function stripHtmlPrefix(html: string): string {
   const prefix = html.slice(0, HTML_RAW_PREFIX_CHARS);
-  const withoutBlocks = prefix
-    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, "")
-    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, "")
-    .replace(/<!--[\s\S]*?-->/g, "")
+  const withoutBlocks = stripHtmlComments(
+    stripRawTagBlock(stripRawTagBlock(prefix, "script"), "style"),
+  )
     .replace(/<br\s*\/?>/gi, "\n")
-    .replace(/<\/?(?:p|div|tr|li|h[1-6]|blockquote)\b[^>]*>/gi, "\n")
-    .replace(/<[^>]*>/g, "");
+    .replace(/<\/?(?:p|div|tr|li|h[1-6]|blockquote)\b[^<>]*>/gi, "\n")
+    .replace(/<[^<>]*>/g, "");
   return decodeHtmlEntities(withoutBlocks).slice(0, HTML_TEXT_SCAN_CHARS);
 }
 
@@ -173,13 +248,17 @@ export function sanitizeAttachmentFilename(
 
   if (cleaned.length > LIMITS.MAX_FILENAME_CHARS) {
     const lastDot = cleaned.lastIndexOf(".");
-    if (lastDot > 0 && cleaned.length - lastDot <= MAX_EXTENSION_CHARS) {
-      const ext = cleaned.slice(lastDot);
-      cleaned = cleaned.slice(0, LIMITS.MAX_FILENAME_CHARS - ext.length) + ext;
+    const ext = lastDot > 0 ? cleaned.slice(lastDot) : "";
+    if (ext.length > 1 && ext.length <= MAX_EXTENSION_CHARS) {
+      const stem = cleaned
+        .slice(0, LIMITS.MAX_FILENAME_CHARS - ext.length)
+        .replace(/[.\s]+$/, "");
+      cleaned = stem.length > 0 ? stem + ext : fallback;
     } else {
-      cleaned = cleaned.slice(0, LIMITS.MAX_FILENAME_CHARS);
+      cleaned = cleaned
+        .slice(0, LIMITS.MAX_FILENAME_CHARS)
+        .replace(/[.\s]+$/, "");
     }
-    cleaned = cleaned.trim();
   }
 
   return cleaned.length > 0 ? cleaned : fallback;
