@@ -42,7 +42,8 @@ interface KeptAttachment {
   index: number;
   filename: string;
   contentType: string;
-  bytes: Uint8Array;
+  size: number;
+  bytes: Uint8Array | null;
   blobKey: string;
 }
 
@@ -64,6 +65,12 @@ function concatBytes(chunks: Uint8Array[], totalLength: number): Uint8Array {
     offset += chunk.byteLength;
   }
   return out;
+}
+
+function toExactArrayBufferOrView(buf: Uint8Array): ArrayBuffer | Uint8Array {
+  return buf.byteOffset === 0 && buf.byteLength === buf.buffer.byteLength
+    ? (buf.buffer as ArrayBuffer)
+    : buf;
 }
 
 async function cancelReader(
@@ -154,7 +161,7 @@ async function alertPostAuthError(
     }
 
     const url = `${config.telegramApiBase}/bot${config.telegramBotToken}/sendMessage`;
-    await fetchFn(url, {
+    const res = await fetchFn(url, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -163,6 +170,7 @@ async function alertPostAuthError(
         link_preview_options: { is_disabled: true },
       }),
     });
+    await res.body?.cancel().catch(() => {});
   } catch {
     // Notification failures must never crash ingest or hide the rejection.
   }
@@ -179,7 +187,26 @@ export async function handleEmail(
 ): Promise<void> {
   const startedAt = Date.now();
   const traceId = generateTraceId();
-  const config = parseConfig(env);
+
+  let config: AppConfig;
+  try {
+    config = parseConfig(env);
+  } catch {
+    message.setReject(GENERIC_REJECT);
+    logEvent(
+      { logEnabled: env.LOG_ENABLED?.trim().toLowerCase() !== "false" },
+      {
+        traceId,
+        event: "email.ingest",
+        outcome: "reject",
+        errorCode: "internal_error",
+        rawSize: message.rawSize,
+        durationMs: Date.now() - startedAt,
+      },
+    );
+    return;
+  }
+
   const blobStore = deps?.blobStore ?? new R2BlobStore(env.BLOBS);
   const fetchFn = deps?.fetchFn ?? fetch;
   const doStub =
@@ -188,10 +215,27 @@ export async function handleEmail(
       locationHint: config.doLocationHint,
     }) as DurableObjectStub<GateDO>);
 
+  let activeReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+  const uploadedKeys: string[] = [];
+  let postAuth = false;
+  let collection: "inbox" | "vault" | undefined;
+  let rejected = false;
+  let latestSizes: ErrorSizes = { rawSize: message.rawSize };
+  let unexpectedErrorCode: "internal_error" | "stream_error" = "internal_error";
+
+  const cancelActiveReader = async (): Promise<void> => {
+    if (activeReader) {
+      const r = activeReader;
+      activeReader = null;
+      await cancelReader(r);
+    }
+  };
+
   const rejectPreAuth = (
     errorCode: string,
     extra: { headerBytes?: number; headerNames?: string[] } = {},
   ): void => {
+    rejected = true;
     message.setReject(GENERIC_REJECT);
     logEvent(config, {
       traceId,
@@ -208,420 +252,385 @@ export async function handleEmail(
   const rejectPostAuth = async (
     errorCode: string,
     sizes: ErrorSizes,
-    collection?: "inbox" | "vault",
+    col?: "inbox" | "vault",
   ): Promise<void> => {
+    rejected = true;
     message.setReject(GENERIC_REJECT);
     logEvent(config, {
       traceId,
       event: "email.ingest",
       outcome: "reject",
       errorCode,
-      collection,
+      collection: col,
       ...sizes,
       durationMs: Date.now() - startedAt,
     });
     await alertPostAuthError(config, doStub, fetchFn, errorCode, sizes);
   };
 
-  // Step 1: Stream <= 64 KB headers and verify by header position (pre-auth; NO Telegram alert).
-  const headerResult = await readHeaderBlock(message.raw, LIMITS.HEADER_BYTES);
-  if (!headerResult.ok) {
-    rejectPreAuth(headerResult.errorCode);
-    return;
-  }
-
-  const verified = verifyHeaders(headerResult.headerBytes, {
-    envelopeTo: message.to,
-    allowedSenders: config.allowedSenders,
-  });
-  if (!verified.ok) {
-    await cancelReader(headerResult.reader);
-    rejectPreAuth(verified.errorCode, {
-      headerBytes: headerResult.headerBytes.byteLength,
-      headerNames: verified.headerNames,
-    });
-    return;
-  }
-
-  const headerBytesLen = headerResult.headerBytes.byteLength;
-
-  // Step 2: Route recipient (post-auth; reject vault generically in Phase 1).
-  const route = routeRecipient(message.to);
-  if (!route.ok) {
-    await cancelReader(headerResult.reader);
-    await rejectPostAuth(route.errorCode, {
-      rawSize: message.rawSize,
-      headerBytes: headerBytesLen,
-    });
-    return;
-  }
-
-  if (route.collection === "vault") {
-    await cancelReader(headerResult.reader);
-    await rejectPostAuth(
-      "vault_not_configured",
-      { rawSize: message.rawSize, headerBytes: headerBytesLen },
-      "vault",
-    );
-    return;
-  }
-
-  // Step 3: Fail-fast rawSize check (post-auth, BEFORE buffering body).
-  if (message.rawSize > config.maxRawEmailBytes) {
-    await cancelReader(headerResult.reader);
-    await rejectPostAuth(
-      "oversize_raw_email",
-      { rawSize: message.rawSize, headerBytes: headerBytesLen },
-      "inbox",
-    );
-    return;
-  }
-
-  // Step 4: Buffer remainder enforcing actual byte ceiling, parse, and release raw buffer.
-  const chunks: Uint8Array[] = [headerResult.rawPrefix];
-  let totalBytes = headerResult.rawPrefix.byteLength;
-  if (totalBytes > config.maxRawEmailBytes) {
-    await cancelReader(headerResult.reader);
-    await rejectPostAuth(
-      "oversize_raw_email",
-      { rawSize: totalBytes, headerBytes: headerBytesLen },
-      "inbox",
-    );
-    return;
-  }
-
-  while (true) {
-    const { done, value } = await headerResult.reader.read();
-    if (done) break;
-    if (value.byteLength === 0) continue;
-    totalBytes += value.byteLength;
-    if (totalBytes > config.maxRawEmailBytes) {
-      await cancelReader(headerResult.reader);
-      await rejectPostAuth(
-        "oversize_raw_email",
-        { rawSize: totalBytes, headerBytes: headerBytesLen },
-        "inbox",
-      );
-      return;
-    }
-    chunks.push(value);
-  }
-
-  let raw: Uint8Array | null = concatBytes(chunks, totalBytes);
-  chunks.length = 0;
-
-  const parseStart = Date.now();
-  let email: Email;
   try {
-    email = await PostalMime.parse(raw, {
-      maxNestingDepth: LIMITS.POSTAL_MIME_MAX_NESTING_DEPTH,
-      maxPartCount: LIMITS.POSTAL_MIME_MAX_PART_COUNT,
-      maxHeadersSize: LIMITS.POSTAL_MIME_MAX_HEADERS_SIZE,
+    // Step 1: Stream <= 64 KB headers and verify by header position (pre-auth; NO Telegram alert).
+    let headerResult: Awaited<ReturnType<typeof readHeaderBlock>> | null =
+      await readHeaderBlock(message.raw, LIMITS.HEADER_BYTES);
+    if (!headerResult.ok) {
+      rejectPreAuth(headerResult.errorCode);
+      return;
+    }
+
+    activeReader = headerResult.reader;
+    const headerBytesLen = headerResult.headerBytes.byteLength;
+    latestSizes = { rawSize: message.rawSize, headerBytes: headerBytesLen };
+
+    const verified = verifyHeaders(headerResult.headerBytes, {
+      envelopeTo: message.to,
+      allowedSenders: config.allowedSenders,
     });
-  } catch (err) {
+    if (!verified.ok) {
+      headerResult = null;
+      await cancelActiveReader();
+      rejectPreAuth(verified.errorCode, {
+        headerBytes: headerBytesLen,
+        headerNames: verified.headerNames,
+      });
+      return;
+    }
+
+    // Release headerResult before buffering/parsing so rawPrefix is not double-pinned.
+    const rawPrefix = headerResult.rawPrefix;
+    headerResult = null;
+    postAuth = true;
+
+    // Step 2: Route recipient (post-auth; reject vault generically in Phase 1).
+    const route = routeRecipient(message.to);
+    if (!route.ok) {
+      await cancelActiveReader();
+      await rejectPostAuth(route.errorCode, latestSizes);
+      return;
+    }
+    collection = route.collection;
+
+    if (route.collection === "vault") {
+      await cancelActiveReader();
+      await rejectPostAuth("vault_not_configured", latestSizes, "vault");
+      return;
+    }
+
+    // Step 3: Fail-fast rawSize check (post-auth, BEFORE buffering body).
+    if (message.rawSize > config.maxRawEmailBytes) {
+      await cancelActiveReader();
+      await rejectPostAuth("oversize_raw_email", latestSizes, "inbox");
+      return;
+    }
+
+    // Step 4: Buffer remainder enforcing actual byte ceiling, parse, and release raw buffer.
+    const chunks: Uint8Array[] = [rawPrefix];
+    let totalBytes = rawPrefix.byteLength;
+    latestSizes = { rawSize: totalBytes, headerBytes: headerBytesLen };
+    if (totalBytes > config.maxRawEmailBytes) {
+      await cancelActiveReader();
+      await rejectPostAuth("oversize_raw_email", latestSizes, "inbox");
+      return;
+    }
+
+    unexpectedErrorCode = "stream_error";
+    while (true) {
+      const { done, value } = await activeReader.read();
+      if (done) break;
+      if (value.byteLength === 0) continue;
+      totalBytes += value.byteLength;
+      latestSizes = { rawSize: totalBytes, headerBytes: headerBytesLen };
+      if (totalBytes > config.maxRawEmailBytes) {
+        await cancelActiveReader();
+        await rejectPostAuth("oversize_raw_email", latestSizes, "inbox");
+        return;
+      }
+      chunks.push(value);
+    }
+    activeReader = null;
+    unexpectedErrorCode = "internal_error";
+
+    let raw: Uint8Array | null = concatBytes(chunks, totalBytes);
+    chunks.length = 0;
+
+    const parseStart = Date.now();
+    let email: Email;
+    try {
+      const parsePromise = PostalMime.parse(toExactArrayBufferOrView(raw), {
+        maxNestingDepth: LIMITS.POSTAL_MIME_MAX_NESTING_DEPTH,
+        maxPartCount: LIMITS.POSTAL_MIME_MAX_PART_COUNT,
+        maxHeadersSize: LIMITS.POSTAL_MIME_MAX_HEADERS_SIZE,
+      });
+      // Release caller reference before awaiting parse.
+      raw = null;
+      email = await parsePromise;
+    } catch {
+      raw = null;
+      const parseMs = Date.now() - parseStart;
+      latestSizes = { rawSize: totalBytes, headerBytes: headerBytesLen, parseMs };
+      await rejectPostAuth("parse_error", latestSizes, "inbox");
+      return;
+    }
     const parseMs = Date.now() - parseStart;
-    const isMaxParts =
-      typeof err === "object" &&
-      err !== null &&
-      "code" in err &&
-      (err as { code?: unknown }).code === "EMAXPARTCOUNT";
-    await rejectPostAuth(
-      isMaxParts ? "too_many_attachments" : "parse_error",
-      { rawSize: totalBytes, headerBytes: headerBytesLen, parseMs },
-      "inbox",
-    );
-    return;
-  } finally {
-    raw = null;
-  }
-  const parseMs = Date.now() - parseStart;
+    latestSizes = { rawSize: totalBytes, headerBytes: headerBytesLen, parseMs };
 
-  // Cross-check postal-mime parsed addresses and Message-ID against verified headers.
-  const parsedFrom =
-    email.from && !("group" in email.from) && typeof email.from.address === "string"
-      ? email.from.address.trim().toLowerCase()
-      : null;
-  if (parsedFrom !== verified.from) {
-    await rejectPostAuth(
-      "from_mismatch",
-      { rawSize: totalBytes, headerBytes: headerBytesLen, parseMs },
-      "inbox",
-    );
-    return;
-  }
-
-  const parsedToList = flattenAddresses(email.to);
-  if (!parsedToList.includes(verified.to)) {
-    await rejectPostAuth(
-      "to_mismatch",
-      { rawSize: totalBytes, headerBytes: headerBytesLen, parseMs },
-      "inbox",
-    );
-    return;
-  }
-
-  const parsedMessageId =
-    typeof email.messageId === "string" ? email.messageId.trim() : null;
-  if (parsedMessageId !== verified.messageId) {
-    await rejectPostAuth(
-      "message_id_mismatch",
-      { rawSize: totalBytes, headerBytes: headerBytesLen, parseMs },
-      "inbox",
-    );
-    return;
-  }
-
-  // Step 5: Enforce limits, filter attachments, and pre-check duplicate Message-ID.
-  const rawSubject = email.subject ?? "";
-  if (rawSubject.length > LIMITS.MAX_SUBJECT_CHARS) {
-    await rejectPostAuth(
-      "subject_too_long",
-      { rawSize: totalBytes, headerBytes: headerBytesLen, parseMs },
-      "inbox",
-    );
-    return;
-  }
-
-  const itemId = generateUuidV7();
-  const kept: KeptAttachment[] = [];
-  let attachmentBytes = 0;
-
-  for (const att of email.attachments) {
-    const bytes = toUint8Array(att.content, att.encoding);
-    if (
-      !shouldKeepAttachment({
-        mimeType: att.mimeType,
-        disposition: att.disposition,
-        contentId: att.contentId,
-        size: bytes.byteLength,
-      })
-    ) {
-      continue;
-    }
-
-    if (kept.length >= LIMITS.MAX_ATTACHMENTS) {
-      await rejectPostAuth(
-        "too_many_attachments",
-        { rawSize: totalBytes, headerBytes: headerBytesLen, parseMs },
-        "inbox",
-      );
+    // Cross-check postal-mime parsed addresses and Message-ID against verified headers.
+    const parsedFrom =
+      email.from &&
+      !("group" in email.from) &&
+      typeof email.from.address === "string"
+        ? email.from.address.trim().toLowerCase()
+        : null;
+    if (parsedFrom !== verified.from) {
+      await rejectPostAuth("from_mismatch", latestSizes, "inbox");
       return;
     }
 
-    if (att.filename && att.filename.length > LIMITS.MAX_FILENAME_CHARS) {
-      await rejectPostAuth(
-        "filename_too_long",
-        { rawSize: totalBytes, headerBytes: headerBytesLen, parseMs },
-        "inbox",
-      );
+    const parsedToList = flattenAddresses(email.to);
+    if (!parsedToList.includes(verified.to)) {
+      await rejectPostAuth("to_mismatch", latestSizes, "inbox");
       return;
     }
 
-    if (bytes.byteLength > LIMITS.MAX_ATTACHMENT_BYTES) {
-      await rejectPostAuth(
-        "oversize_attachment",
-        {
+    const parsedMessageId =
+      typeof email.messageId === "string" ? email.messageId.trim() : null;
+    if (parsedMessageId !== verified.messageId) {
+      await rejectPostAuth("message_id_mismatch", latestSizes, "inbox");
+      return;
+    }
+
+    // Step 5: Enforce limits, filter attachments, and pre-check duplicate Message-ID.
+    const rawSubject = email.subject ?? "";
+    if (rawSubject.length > LIMITS.MAX_SUBJECT_CHARS) {
+      await rejectPostAuth("subject_too_long", latestSizes, "inbox");
+      return;
+    }
+
+    const itemId = generateUuidV7();
+    const kept: KeptAttachment[] = [];
+    let attachmentBytes = 0;
+
+    for (const att of email.attachments) {
+      const bytes = toUint8Array(att.content, att.encoding);
+      if (
+        !shouldKeepAttachment({
+          mimeType: att.mimeType,
+          disposition: att.disposition,
+          contentId: att.contentId,
+          size: bytes.byteLength,
+        })
+      ) {
+        continue;
+      }
+
+      if (kept.length >= LIMITS.MAX_ATTACHMENTS) {
+        email.attachments.length = 0;
+        await rejectPostAuth("too_many_attachments", latestSizes, "inbox");
+        return;
+      }
+
+      if (att.filename && att.filename.length > LIMITS.MAX_FILENAME_CHARS) {
+        email.attachments.length = 0;
+        await rejectPostAuth("filename_too_long", latestSizes, "inbox");
+        return;
+      }
+
+      if (bytes.byteLength > LIMITS.MAX_ATTACHMENT_BYTES) {
+        email.attachments.length = 0;
+        latestSizes = {
           rawSize: totalBytes,
           headerBytes: headerBytesLen,
           attachmentBytes: bytes.byteLength,
           parseMs,
-        },
-        "inbox",
-      );
-      return;
-    }
+        };
+        await rejectPostAuth("oversize_attachment", latestSizes, "inbox");
+        return;
+      }
 
-    const index = kept.length;
-    const contentType =
-      att.mimeType.split(";")[0].trim().toLowerCase() ||
-      "application/octet-stream";
-    kept.push({
-      index,
-      filename: sanitizeAttachmentFilename(att.filename ?? undefined, index),
-      contentType,
-      bytes,
-      blobKey: `inbox/${itemId}/${index}`,
-    });
-    attachmentBytes += bytes.byteLength;
-  }
-
-  const createdAt = Date.now();
-  const dateStr = email.date ?? new Date(createdAt).toISOString();
-  const forwardedFrom = extractForwardedFrom(email.text, email.html);
-
-  const descriptors: AttachmentDescriptor[] = kept.map((att) => ({
-    index: att.index,
-    filename: att.filename,
-    content_type: att.contentType,
-    size: att.bytes.byteLength,
-    blob_key: att.blobKey,
-    iv: PLACEHOLDER_IV_12B,
-  }));
-
-  const content: ItemContent = {
-    headers: {
-      from: verified.from,
-      to: verified.to,
-      subject: rawSubject,
-      date: dateStr,
-      message_id: verified.messageId,
-    },
-    forwarded_from: forwardedFrom,
-    text: email.text ?? null,
-    html: email.html ?? null,
-    attachments: descriptors,
-  };
-
-  // Exact byte length before uploading blobs (real 12-byte base64url IVs are always 16 chars).
-  const contentBytes = encoder.encode(JSON.stringify(content)).byteLength;
-  if (contentBytes > LIMITS.MAX_CONTENT_BYTES) {
-    await rejectPostAuth(
-      "oversize_content",
-      {
-        rawSize: totalBytes,
-        headerBytes: headerBytesLen,
-        contentBytes,
-        attachmentBytes,
-        parseMs,
-      },
-      "inbox",
-    );
-    return;
-  }
-
-  const messageIdHmac = await hmacSha256Hex(
-    config.sessionSecret,
-    `mid:inbox:${verified.messageId}`,
-  );
-  if (await doStub.hasMessageId(messageIdHmac)) {
-    await rejectPostAuth(
-      "duplicate_message_id",
-      {
-        rawSize: totalBytes,
-        headerBytes: headerBytesLen,
-        contentBytes,
-        attachmentBytes,
-        parseMs,
-      },
-      "inbox",
-    );
-    return;
-  }
-
-  // Step 6: Seal and upload kept attachments sequentially (never Promise.all).
-  const blobStart = Date.now();
-  const inboxKey = await importAesKey(config.inboxKeyBytes, ["encrypt"]);
-  const uploadedKeys: string[] = [];
-
-  for (let i = 0; i < kept.length; i++) {
-    const att = kept[i];
-    try {
-      const aad = buildAad({
-        alg: "A256GCM",
-        id: itemId,
-        collection: "inbox",
-        part: `att:${i}`,
+      const index = kept.length;
+      const contentType =
+        att.mimeType.split(";")[0].trim().toLowerCase() ||
+        "application/octet-stream";
+      kept.push({
+        index,
+        filename: sanitizeAttachmentFilename(att.filename ?? undefined, index),
+        contentType,
+        size: bytes.byteLength,
+        bytes,
+        blobKey: `inbox/${itemId}/${index}`,
       });
-      const { iv, ciphertext } = await sealBytes(inboxKey, att.bytes, aad);
-      await blobStore.put(att.blobKey, ciphertext);
-      uploadedKeys.push(att.blobKey);
-      descriptors[i].iv = toBase64Url(iv);
-    } catch {
-      const blobMs = Date.now() - blobStart;
-      await rollbackBlobs(blobStore, uploadedKeys);
-      await rejectPostAuth(
-        "blob_put_failed",
-        {
-          rawSize: totalBytes,
-          headerBytes: headerBytesLen,
-          contentBytes,
-          attachmentBytes,
-          parseMs,
-          blobMs,
-        },
-        "inbox",
-      );
-      return;
+      attachmentBytes += bytes.byteLength;
     }
-  }
-  const blobMs = Date.now() - blobStart;
+    // Release parsed attachment buffers now that kept owns the references.
+    email.attachments.length = 0;
 
-  // Step 7: Seal body and persist atomically in GateDO; roll back blobs on any failure.
-  const sealedBody = await sealInboxBody(inboxKey, itemId, JSON.stringify(content));
-  const metadata: ItemMetadata = {
-    from: verified.from,
-    forwarded_from: forwardedFrom,
-    subject: rawSubject,
-    date: dateStr,
-    attachments: kept.map((att) => ({
+    const createdAt = Date.now();
+    const dateStr = email.date ?? new Date(createdAt).toISOString();
+    const forwardedFrom = extractForwardedFrom(email.text, email.html);
+
+    const descriptors: AttachmentDescriptor[] = kept.map((att) => ({
       index: att.index,
       filename: att.filename,
       content_type: att.contentType,
-      size: att.bytes.byteLength,
-    })),
-  };
+      size: att.size,
+      blob_key: att.blobKey,
+      iv: PLACEHOLDER_IV_12B,
+    }));
 
-  let putResult: { ok: true } | { ok: false; errorCode: "duplicate_message_id" };
-  try {
-    putResult = await doStub.putItem({
-      id: itemId,
+    const content: ItemContent = {
+      headers: {
+        from: verified.from,
+        to: verified.to,
+        subject: rawSubject,
+        date: dateStr,
+        message_id: verified.messageId,
+      },
+      forwarded_from: forwardedFrom,
+      text: email.text ?? null,
+      html: email.html ?? null,
+      attachments: descriptors,
+    };
+
+    // Exact byte length before uploading blobs (real 12-byte base64url IVs are always 16 chars).
+    const contentBytes = encoder.encode(JSON.stringify(content)).byteLength;
+    latestSizes = {
+      rawSize: totalBytes,
+      headerBytes: headerBytesLen,
+      contentBytes,
+      attachmentBytes,
+      parseMs,
+    };
+    if (contentBytes > LIMITS.MAX_CONTENT_BYTES) {
+      await rejectPostAuth("oversize_content", latestSizes, "inbox");
+      return;
+    }
+
+    const messageIdHmac = await hmacSha256Hex(
+      config.sessionSecret,
+      `mid:inbox:${verified.messageId}`,
+    );
+    if (await doStub.hasMessageId(messageIdHmac)) {
+      await rejectPostAuth("duplicate_message_id", latestSizes, "inbox");
+      return;
+    }
+
+    // Step 6: Seal and upload kept attachments sequentially (never Promise.all).
+    const blobStart = Date.now();
+    const inboxKey = await importAesKey(config.inboxKeyBytes, ["encrypt"]);
+
+    for (let i = 0; i < kept.length; i++) {
+      const att = kept[i];
+      try {
+        const aad = buildAad({
+          alg: "A256GCM",
+          id: itemId,
+          collection: "inbox",
+          part: `att:${i}`,
+        });
+        const { iv, ciphertext } = await sealBytes(inboxKey, att.bytes!, aad);
+        await blobStore.put(att.blobKey, ciphertext);
+        uploadedKeys.push(att.blobKey);
+        descriptors[i].iv = toBase64Url(iv);
+        att.bytes = null;
+      } catch {
+        att.bytes = null;
+        const blobMs = Date.now() - blobStart;
+        latestSizes = { ...latestSizes, blobMs };
+        await rollbackBlobs(blobStore, uploadedKeys);
+        await rejectPostAuth("blob_put_failed", latestSizes, "inbox");
+        return;
+      }
+    }
+    const blobMs = Date.now() - blobStart;
+    latestSizes = { ...latestSizes, blobMs };
+
+    // Step 7: Seal body and persist atomically in GateDO; roll back blobs on any failure.
+    const sealedBody = await sealInboxBody(
+      inboxKey,
+      itemId,
+      JSON.stringify(content),
+    );
+    const metadata: ItemMetadata = {
+      from: verified.from,
+      forwarded_from: forwardedFrom,
+      subject: rawSubject,
+      date: dateStr,
+      attachments: kept.map((att) => ({
+        index: att.index,
+        filename: att.filename,
+        content_type: att.contentType,
+        size: att.size,
+      })),
+    };
+
+    let putResult:
+      | { ok: true }
+      | { ok: false; errorCode: "duplicate_message_id" };
+    try {
+      putResult = await doStub.putItem({
+        id: itemId,
+        collection: "inbox",
+        tags: route.tags,
+        metadata,
+        summary: null,
+        messageIdHmac,
+        attachmentCount: kept.length,
+        createdAt,
+        body: sealedBody,
+      });
+    } catch {
+      await rollbackBlobs(blobStore, uploadedKeys);
+      await rejectPostAuth("store_failed", latestSizes, "inbox");
+      return;
+    }
+
+    if (!putResult.ok) {
+      await rollbackBlobs(blobStore, uploadedKeys);
+      await rejectPostAuth(putResult.errorCode, latestSizes, "inbox");
+      return;
+    }
+
+    logEvent(config, {
+      traceId,
+      event: "email.ingest",
+      outcome: "ok",
+      itemId,
       collection: "inbox",
-      tags: route.tags,
-      metadata,
-      summary: null,
-      messageIdHmac,
+      tagCount: route.tags.length,
       attachmentCount: kept.length,
-      createdAt,
-      body: sealedBody,
+      rawSize: totalBytes,
+      headerBytes: headerBytesLen,
+      contentBytes,
+      attachmentBytes,
+      parseMs,
+      blobMs,
+      durationMs: Date.now() - startedAt,
     });
   } catch {
-    await rollbackBlobs(blobStore, uploadedKeys);
-    await rejectPostAuth(
-      "store_failed",
-      {
-        rawSize: totalBytes,
-        headerBytes: headerBytesLen,
-        contentBytes,
-        attachmentBytes,
-        parseMs,
-        blobMs,
-      },
-      "inbox",
-    );
-    return;
+    if (!rejected) {
+      rejected = true;
+      message.setReject(GENERIC_REJECT);
+    }
+    await cancelActiveReader();
+    if (uploadedKeys.length > 0) {
+      await rollbackBlobs(blobStore, uploadedKeys);
+    }
+    logEvent(config, {
+      traceId,
+      event: "email.ingest",
+      outcome: "reject",
+      errorCode: unexpectedErrorCode,
+      collection,
+      ...latestSizes,
+      durationMs: Date.now() - startedAt,
+    });
+    if (postAuth) {
+      await alertPostAuthError(
+        config,
+        doStub,
+        fetchFn,
+        unexpectedErrorCode,
+        latestSizes,
+      );
+    }
   }
-
-  if (!putResult.ok) {
-    await rollbackBlobs(blobStore, uploadedKeys);
-    await rejectPostAuth(
-      putResult.errorCode,
-      {
-        rawSize: totalBytes,
-        headerBytes: headerBytesLen,
-        contentBytes,
-        attachmentBytes,
-        parseMs,
-        blobMs,
-      },
-      "inbox",
-    );
-    return;
-  }
-
-  logEvent(config, {
-    traceId,
-    event: "email.ingest",
-    outcome: "ok",
-    itemId,
-    collection: "inbox",
-    tagCount: route.tags.length,
-    attachmentCount: kept.length,
-    rawSize: totalBytes,
-    headerBytes: headerBytesLen,
-    contentBytes,
-    attachmentBytes,
-    parseMs,
-    blobMs,
-    durationMs: Date.now() - startedAt,
-  });
 }

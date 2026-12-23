@@ -258,7 +258,6 @@ describe("handleEmail (Task 6)", () => {
   it("ingests inbox email with forwarded text, drops small cid logo, seals body & R2 blobs", async () => {
     const testEnv = makeTestEnv();
     const doStub = freshStub("happy");
-    const blobs = new MemoryBlobStore();
     const fetchCalls: Array<{ url: string; body: string }> = [];
     const fetchFn = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       fetchCalls.push({ url: String(input), body: String(init?.body ?? "") });
@@ -313,8 +312,8 @@ describe("handleEmail (Task 6)", () => {
       rawBytes,
     });
 
+    // Omit deps.blobStore to exercise the default R2BlobStore(env.BLOBS) path.
     await handleEmail(message, testEnv, makeCtx(), {
-      blobStore: blobs,
       fetchFn: fetchFn as unknown as typeof fetch,
       doStub,
     });
@@ -394,14 +393,13 @@ describe("handleEmail (Task 6)", () => {
     expect(content.attachments[0].blob_key).toBe(`inbox/${row.id}/0`);
     expect(content.attachments[1].blob_key).toBe(`inbox/${row.id}/1`);
 
-    // Verify R2 holds ONLY ciphertext (not PDF/ICS plaintext) and decrypts back cleanly
-    expect([...blobs.store.keys()].sort()).toEqual([
-      `inbox/${row.id}/0`,
-      `inbox/${row.id}/1`,
-    ]);
-
-    const blob0Ct = blobs.store.get(`inbox/${row.id}/0`)!;
-    const blob1Ct = blobs.store.get(`inbox/${row.id}/1`)!;
+    // Verify default R2 binding holds ONLY ciphertext (not PDF/ICS plaintext) and decrypts back cleanly
+    const obj0 = await testEnv.BLOBS.get(`inbox/${row.id}/0`);
+    const obj1 = await testEnv.BLOBS.get(`inbox/${row.id}/1`);
+    expect(obj0).not.toBeNull();
+    expect(obj1).not.toBeNull();
+    const blob0Ct = new Uint8Array(await obj0!.arrayBuffer());
+    const blob1Ct = new Uint8Array(await obj1!.arrayBuffer());
     expect(decoder.decode(blob0Ct)).not.toContain("BEGIN:VCALENDAR");
     expect(decoder.decode(blob1Ct)).not.toContain("CONFIDENTIAL-RECEIPT-BODY");
 
@@ -419,6 +417,8 @@ describe("handleEmail (Task 6)", () => {
     );
     expect(pt0).toEqual(icsBytes);
     expect(pt1).toEqual(pdfBytes);
+    await testEnv.BLOBS.delete(`inbox/${row.id}/0`);
+    await testEnv.BLOBS.delete(`inbox/${row.id}/1`);
 
     // Verify allowlisted log contains zero PII
     const log = loggedLines.find((l) => l.event === "email.ingest");
@@ -744,9 +744,9 @@ describe("handleEmail (Task 6)", () => {
     expect(loggedLines[0].attachmentBytes).toBe(hugePdf.byteLength);
   });
 
-  it("rejects emails with > 50 kept attachments", async () => {
+  it("maps postal-mime EMAXPARTCOUNT (> 50 MIME parts) to parse_error", async () => {
     const testEnv = makeTestEnv();
-    const doStub = freshStub("too-many-atts");
+    const doStub = freshStub("too-many-parts");
     const blobs = new MemoryBlobStore();
 
     const parts = Array.from({ length: LIMITS.MAX_ATTACHMENTS + 1 }, (_, i) => ({
@@ -760,6 +760,48 @@ describe("handleEmail (Task 6)", () => {
       text: "Lots of attachments",
       parts,
     });
+
+    const { message, getRejected } = makeMockMessage({
+      to: "inbox@example.com",
+      rawBytes,
+    });
+
+    await handleEmail(message, testEnv, makeCtx(), { blobStore: blobs, doStub });
+
+    expect(getRejected()).toBe("Message rejected");
+    expect(blobs.putCalls).toHaveLength(0);
+    expect(loggedLines[0].errorCode).toBe("parse_error");
+  });
+
+  it("enforces Step 5 > 50 kept attachments guard directly with too_many_attachments", async () => {
+    const testEnv = makeTestEnv();
+    const doStub = freshStub("too-many-kept-atts");
+    const blobs = new MemoryBlobStore();
+    const mid = `<kept-51-${++seq}@example.com>`;
+
+    const rawBytes = encoder.encode(
+      [
+        ...makeAuthHeaders({ to: "inbox@example.com", messageId: mid }),
+        "",
+        "Body",
+      ].join("\r\n"),
+    );
+
+    vi.spyOn(PostalMime, "parse").mockResolvedValueOnce({
+      headers: [],
+      headerLines: [],
+      from: { name: "", address: "owner@example.com" },
+      to: [{ name: "", address: "inbox@example.com" }],
+      messageId: mid,
+      subject: "Hi",
+      text: "Body",
+      attachments: Array.from({ length: LIMITS.MAX_ATTACHMENTS + 1 }, (_, i) => ({
+        filename: `att-${i}.pdf`,
+        mimeType: "application/pdf",
+        disposition: "attachment",
+        content: encoder.encode("pdf"),
+      })),
+    } as unknown as Email);
 
     const { message, getRejected } = makeMockMessage({
       to: "inbox@example.com",
@@ -1181,5 +1223,201 @@ describe("handleEmail (Task 6)", () => {
     await handleEmail(message, testEnv, makeCtx(), { blobStore: seqStore, doStub });
     expect(getRejected()).toBeNull();
     expect(maxInFlight).toBe(1);
+  });
+
+  it("handles stream errors during body read fail-closed with post-auth alert", async () => {
+    const testEnv = makeTestEnv({ NOTIFY_ON_ERRORS: "true" });
+    const doStub = freshStub("stream-err");
+    const blobs = new MemoryBlobStore();
+    const fetchFn = vi.fn(async () => new Response('{"ok":true}', { status: 200 }));
+
+    let pulls = 0;
+    const headerChunk = encoder.encode(
+      [...makeAuthHeaders({ to: "inbox@example.com" }), "", ""].join("\r\n"),
+    );
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        pulls++;
+        if (pulls === 1) {
+          controller.enqueue(headerChunk);
+        } else {
+          controller.error(new Error("Simulated stream failure"));
+        }
+      },
+    });
+
+    const { message, getRejected } = makeMockMessage({
+      to: "inbox@example.com",
+      stream,
+      rawSize: headerChunk.byteLength + 100,
+    });
+
+    await expect(
+      handleEmail(message, testEnv, makeCtx(), {
+        blobStore: blobs,
+        fetchFn: fetchFn as unknown as typeof fetch,
+        doStub,
+      }),
+    ).resolves.toBeUndefined();
+
+    expect(getRejected()).toBe("Message rejected");
+    expect(blobs.putCalls).toHaveLength(0);
+    expect(loggedLines[0].errorCode).toBe("stream_error");
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+  });
+
+  it("handles doStub.hasMessageId throwing fail-closed with post-auth alert", async () => {
+    const testEnv = makeTestEnv({ NOTIFY_ON_ERRORS: "true" });
+    const realStub = freshStub("has-mid-throw");
+    const blobs = new MemoryBlobStore();
+    const fetchFn = vi.fn(async () => new Response('{"ok":true}', { status: 200 }));
+
+    const throwingStub = {
+      hasMessageId: async () => {
+        throw new Error("DO RPC error");
+      },
+      shouldSendErrorAlert: (k: string) => realStub.shouldSendErrorAlert(k),
+      putItem: (input: Parameters<GateDO["putItem"]>[0]) => realStub.putItem(input),
+    } as unknown as DurableObjectStub<GateDO>;
+
+    const rawBytes = buildMultipartEmail({
+      to: "inbox@example.com",
+      messageId: "<has-mid-throw@example.com>",
+      text: "Hello",
+      parts: [
+        {
+          filename: "doc.pdf",
+          contentType: "application/pdf",
+          disposition: "attachment",
+          data: encoder.encode("pdf"),
+        },
+      ],
+    });
+
+    const { message, getRejected } = makeMockMessage({
+      to: "inbox@example.com",
+      rawBytes,
+    });
+
+    await expect(
+      handleEmail(message, testEnv, makeCtx(), {
+        blobStore: blobs,
+        fetchFn: fetchFn as unknown as typeof fetch,
+        doStub: throwingStub,
+      }),
+    ).resolves.toBeUndefined();
+
+    expect(getRejected()).toBe("Message rejected");
+    expect(blobs.putCalls).toHaveLength(0);
+    expect(loggedLines[0].errorCode).toBe("internal_error");
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+  });
+
+  it("rolls back uploaded blobs and rejects if sealInboxBody fails after upload", async () => {
+    const testEnv = makeTestEnv({ NOTIFY_ON_ERRORS: "true" });
+    const doStub = freshStub("seal-body-fail");
+    const blobs = new MemoryBlobStore();
+    const fetchFn = vi.fn(async () => new Response('{"ok":true}', { status: 200 }));
+
+    const origEncrypt = crypto.subtle.encrypt.bind(crypto.subtle);
+    let encryptCalls = 0;
+    vi.spyOn(crypto.subtle, "encrypt").mockImplementation(
+      async (...args: Parameters<typeof crypto.subtle.encrypt>) => {
+        encryptCalls++;
+        // Calls 1 and 2 seal attachments #0 and #1; call 3 seals the email body.
+        if (encryptCalls === 3) {
+          throw new Error("Simulated body seal failure");
+        }
+        return origEncrypt(...args);
+      },
+    );
+
+    const rawBytes = buildMultipartEmail({
+      to: "inbox@example.com",
+      messageId: "<seal-body-fail@example.com>",
+      text: "Two attachments then body seal fails",
+      parts: [
+        {
+          filename: "a0.pdf",
+          contentType: "application/pdf",
+          disposition: "attachment",
+          data: encoder.encode("000"),
+        },
+        {
+          filename: "a1.pdf",
+          contentType: "application/pdf",
+          disposition: "attachment",
+          data: encoder.encode("111"),
+        },
+      ],
+    });
+
+    const { message, getRejected } = makeMockMessage({
+      to: "inbox@example.com",
+      rawBytes,
+    });
+
+    await expect(
+      handleEmail(message, testEnv, makeCtx(), {
+        blobStore: blobs,
+        fetchFn: fetchFn as unknown as typeof fetch,
+        doStub,
+      }),
+    ).resolves.toBeUndefined();
+
+    expect(getRejected()).toBe("Message rejected");
+    expect(blobs.putCalls).toHaveLength(2);
+    expect(blobs.deleteCalls).toEqual([...blobs.putCalls]);
+    expect(blobs.store.size).toBe(0);
+    expect(loggedLines[0].errorCode).toBe("internal_error");
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+  });
+
+  it("rejects synchronously without throwing when parseConfig fails", async () => {
+    const badEnv = makeTestEnv({ INBOX_KEY: "not-valid-base64!!" });
+    const rawBytes = encoder.encode("From: owner@example.com\r\n\r\nBody");
+    const { message, getRejected } = makeMockMessage({
+      to: "inbox@example.com",
+      rawBytes,
+    });
+
+    await expect(handleEmail(message, badEnv, makeCtx())).resolves.toBeUndefined();
+    expect(getRejected()).toBe("Message rejected");
+    expect(loggedLines[0].errorCode).toBe("internal_error");
+  });
+
+  it("cancels Telegram alert fetch response body to avoid leaking subrequest connections", async () => {
+    const testEnv = makeTestEnv({ NOTIFY_ON_ERRORS: "true" });
+    const doStub = freshStub("cancel-tg-body");
+    let bodyCancelled = false;
+
+    const fetchFn = vi.fn(async () => {
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(encoder.encode('{"ok":true}'));
+        },
+        cancel() {
+          bodyCancelled = true;
+        },
+      });
+      return new Response(body, { status: 200 });
+    });
+
+    const rawBytes = encoder.encode(
+      [...makeAuthHeaders({ to: "vault@example.com" }), "", "Body"].join("\r\n"),
+    );
+    const { message, getRejected } = makeMockMessage({
+      to: "vault@example.com",
+      rawBytes,
+    });
+
+    await handleEmail(message, testEnv, makeCtx(), {
+      fetchFn: fetchFn as unknown as typeof fetch,
+      doStub,
+    });
+
+    expect(getRejected()).toBe("Message rejected");
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+    expect(bodyCancelled).toBe(true);
   });
 });
