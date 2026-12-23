@@ -417,17 +417,31 @@ describe("GateDO inboxList", () => {
     expect(newer.next_before).toBeNull();
   });
 
-  it("clamps limit against 0, negative, >100, and non-finite values (NaN/Infinity)", async () => {
+  it("clamps limit against 0, negative, >100, and non-finite values (NaN/±Infinity)", async () => {
     const stub = freshStub("list-limit-clamp");
-    for (let i = 1; i <= 21; i++) {
-      const ts = 1_700_000_000_000 + i * 1000;
-      await stub.putItem(
-        await makeInboxItem({
-          id: generateUuidV7(ts),
-          createdAt: ts,
-        }),
-      );
-    }
+    await stub.isAgentsEnabled();
+
+    const ids: string[] = [];
+    const metadataJson = JSON.stringify(makeMetadata());
+    await runInDurableObject(stub, async (_instance, state) => {
+      state.storage.transactionSync(() => {
+        for (let i = 1; i <= 101; i++) {
+          const ts = 1_700_000_000_000 + i * 1000;
+          const id = generateUuidV7(ts);
+          ids.push(id);
+          state.storage.sql.exec(
+            `INSERT INTO items (
+              id, collection, tags_json, metadata_json, summary_json,
+              message_id_hmac, attachment_count, created_at
+            ) VALUES (?, 'inbox', '[]', ?, NULL, ?, 0, ?)`,
+            id,
+            metadataJson,
+            `hmac-clamp-${i}`,
+            ts,
+          );
+        }
+      });
+    });
 
     expect((await stub.inboxList({ limit: 0 })).items).toHaveLength(1);
     expect((await stub.inboxList({ limit: -5 })).items).toHaveLength(1);
@@ -436,13 +450,24 @@ describe("GateDO inboxList", () => {
     expect(nanRes.items).toHaveLength(LIMITS.INBOX_LIST_DEFAULT_LIMIT);
     expect(nanRes.next_before).not.toBeNull();
 
-    const infRes = await stub.inboxList({ limit: Number.POSITIVE_INFINITY });
-    expect(infRes.items).toHaveLength(LIMITS.INBOX_LIST_DEFAULT_LIMIT);
-    expect(infRes.next_before).not.toBeNull();
+    const posInfRes = await stub.inboxList({ limit: Number.POSITIVE_INFINITY });
+    expect(posInfRes.items).toHaveLength(LIMITS.INBOX_LIST_DEFAULT_LIMIT);
+    expect(posInfRes.next_before).not.toBeNull();
+
+    const negInfRes = await stub.inboxList({ limit: Number.NEGATIVE_INFINITY });
+    expect(negInfRes.items).toHaveLength(LIMITS.INBOX_LIST_DEFAULT_LIMIT);
+    expect(negInfRes.next_before).not.toBeNull();
 
     const overRes = await stub.inboxList({ limit: 101 });
-    expect(overRes.items).toHaveLength(21);
-    expect(overRes.next_before).toBeNull();
+    expect(overRes.items).toHaveLength(LIMITS.INBOX_LIST_MAX_LIMIT);
+    expect(overRes.next_before).toBe(overRes.items[99].id);
+
+    const tailRes = await stub.inboxList({
+      before: overRes.next_before!,
+      limit: 101,
+    });
+    expect(tailRes.items.map((i) => i.id)).toEqual([ids[0]]);
+    expect(tailRes.next_before).toBeNull();
   });
 });
 
