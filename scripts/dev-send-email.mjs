@@ -387,10 +387,13 @@ function buildFixture(name, { from, domain, toOverride }) {
 
 function classifyOutcome(status, bodyText) {
   const lowered = bodyText.toLowerCase();
-  if (status >= 400 || lowered.includes("rejected") || lowered.includes("reject")) {
+  if ((status === 200 || status === 400) && lowered.includes("rejected")) {
     return "reject";
   }
-  return "accept";
+  if (status === 200 && lowered.includes("processed")) {
+    return "accept";
+  }
+  return "error";
 }
 
 async function sendFixture(baseUrl, fixture) {

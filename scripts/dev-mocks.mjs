@@ -42,12 +42,14 @@ function parsePort(argv) {
   return port;
 }
 
-function sendJson(res, status, payload) {
+function sendJson(res, status, payload, extraHeaders = {}) {
+  if (res.writableEnded || res.destroyed) return;
   const body = JSON.stringify(payload);
   res.writeHead(status, {
     "Content-Type": "application/json",
     "Content-Length": Buffer.byteLength(body),
     "Cache-Control": "no-store",
+    ...extraHeaders,
   });
   res.end(body);
 }
@@ -58,31 +60,59 @@ function readBodyLimited(req, limitBytes) {
     let total = 0;
     let settled = false;
 
-    req.on("data", (chunk) => {
+    const cleanup = () => {
+      req.removeListener("data", onData);
+      req.removeListener("end", onEnd);
+      req.removeListener("error", onError);
+      req.removeListener("close", onClose);
+    };
+
+    const onData = (chunk) => {
       if (settled) return;
       total += chunk.length;
       if (total > limitBytes) {
         settled = true;
+        chunks.length = 0;
+        cleanup();
+        req.resume();
         const err = new Error("Payload too large");
         err.code = "BODY_TOO_LARGE";
-        req.resume();
         reject(err);
         return;
       }
       chunks.push(chunk);
-    });
+    };
 
-    req.on("end", () => {
+    const onEnd = () => {
       if (settled) return;
       settled = true;
+      cleanup();
       resolve(Buffer.concat(chunks, total));
-    });
+    };
 
-    req.on("error", (err) => {
+    const onError = (err) => {
       if (settled) return;
       settled = true;
+      chunks.length = 0;
+      cleanup();
       reject(err);
-    });
+    };
+
+    const onClose = () => {
+      if (!settled && !req.complete) {
+        settled = true;
+        chunks.length = 0;
+        cleanup();
+        const err = new Error("Client aborted request");
+        err.code = "CLIENT_ABORTED";
+        reject(err);
+      }
+    };
+
+    req.on("data", onData);
+    req.on("end", onEnd);
+    req.on("error", onError);
+    req.on("close", onClose);
   });
 }
 
@@ -121,7 +151,15 @@ const server = http.createServer(async (req, res) => {
     rawBody = await readBodyLimited(req, MAX_BODY_BYTES);
   } catch (err) {
     if (err.code === "BODY_TOO_LARGE") {
-      sendJson(res, 413, { ok: false, description: "Payload too large" });
+      sendJson(
+        res,
+        413,
+        { ok: false, description: "Payload too large" },
+        { Connection: "close" },
+      );
+      return;
+    }
+    if (err.code === "CLIENT_ABORTED") {
       return;
     }
     sendJson(res, 400, { ok: false, description: "Failed to read body" });
