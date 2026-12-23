@@ -235,14 +235,42 @@ describe("readHeaderBlock", () => {
     expect(res.remainderPrefix.byteLength).toBe(body.length);
   });
 
-  it("accepts a header block whose separator starts right at maxBytes inside the chunk", async () => {
-    const hdr = "X: " + "a".repeat(60) + "\r\n";
-    const { stream } = makeStream([encoder.encode(hdr + "\r\nbody")]);
-    const res = await readHeaderBlock(stream, hdr.length);
-    expect(res.ok).toBe(true);
-    if (!res.ok) return;
-    expect(res.headerBytes.byteLength).toBe(hdr.length);
-    expect(decoder.decode(res.remainderPrefix)).toBe("body");
+  it("caps header bytes plus terminator identically across chunk boundaries", async () => {
+    const hdr = "X: " + "a".repeat(60) + "\r\n"; // 65 bytes
+    const full = encoder.encode(hdr + "\r\nbody"); // header + CRLF = 67 bytes
+    const exactMax = hdr.length + 2;
+
+    // Single chunk and splits before / inside the CRLF terminator all accept at exactMax.
+    for (const splitAt of [full.byteLength, hdr.length, hdr.length + 1]) {
+      const chunks =
+        splitAt === full.byteLength
+          ? [full]
+          : [full.subarray(0, splitAt), full.subarray(splitAt)];
+      const { stream } = makeStream(chunks);
+      const res = await readHeaderBlock(stream, exactMax);
+      expect(res.ok).toBe(true);
+      if (!res.ok) continue;
+      expect(res.headerBytes.byteLength).toBe(hdr.length);
+      expect(decoder.decode(res.remainderPrefix)).toBe("body");
+    }
+
+    // Both single chunk and split mid-CRLF reject at exactMax - 1 (no extra pull on split).
+    const singleTooSmall = makeStream([full]);
+    expect(await readHeaderBlock(singleTooSmall.stream, exactMax - 1)).toEqual({
+      ok: false,
+      errorCode: "header_block_too_large",
+    });
+
+    const splitTooSmall = makeStream([
+      full.subarray(0, hdr.length + 1),
+      full.subarray(hdr.length + 1),
+    ]);
+    expect(await readHeaderBlock(splitTooSmall.stream, exactMax - 1)).toEqual({
+      ok: false,
+      errorCode: "header_block_too_large",
+    });
+    expect(splitTooSmall.getPullCount()).toBe(1);
+    expect(splitTooSmall.wasCancelled()).toBe(true);
   });
 });
 
@@ -669,6 +697,15 @@ describe("verifyHeaders — reject syntax, From, To (DKIM replay), Message-ID", 
       DEFAULT_OPTS,
     );
     expect(nulByte).toEqual({ ok: false, errorCode: "invalid_header_syntax" });
+
+    const body = encoder.encode(buildCloudflareHeaders());
+    const withBom = new Uint8Array(3 + body.byteLength);
+    withBom.set([0xef, 0xbb, 0xbf], 0);
+    withBom.set(body, 3);
+    expect(verifyHeaders(withBom, DEFAULT_OPTS)).toEqual({
+      ok: false,
+      errorCode: "invalid_header_syntax",
+    });
   });
 
   it("rejects missing, duplicate, multi-address, group, invalid, and disallowed From", () => {

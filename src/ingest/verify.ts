@@ -134,16 +134,17 @@ export async function readHeaderBlock(
       const b = value[i];
       const absPos = chunkOffset + i;
 
+      if (absPos >= maxBytes) {
+        await cancelReader(reader);
+        return { ok: false, errorCode: "header_block_too_large" };
+      }
+
       switch (state) {
         case LineState.LineStart:
           if (b === LF) {
             if (lineStartPos === 0) {
               await cancelReader(reader);
               return { ok: false, errorCode: "leading_blank_line" };
-            }
-            if (lineStartPos > maxBytes) {
-              await cancelReader(reader);
-              return { ok: false, errorCode: "header_block_too_large" };
             }
             const rawPrefix = concatBytes(chunks, totalBytes);
             return {
@@ -154,15 +155,7 @@ export async function readHeaderBlock(
               reader,
             };
           }
-          if (b === CR) {
-            state = LineState.BlankCR;
-          } else {
-            if (absPos >= maxBytes) {
-              await cancelReader(reader);
-              return { ok: false, errorCode: "header_block_too_large" };
-            }
-            state = LineState.LineContent;
-          }
+          state = b === CR ? LineState.BlankCR : LineState.LineContent;
           break;
 
         case LineState.BlankCR:
@@ -171,10 +164,6 @@ export async function readHeaderBlock(
               await cancelReader(reader);
               return { ok: false, errorCode: "leading_blank_line" };
             }
-            if (lineStartPos > maxBytes) {
-              await cancelReader(reader);
-              return { ok: false, errorCode: "header_block_too_large" };
-            }
             const rawPrefix = concatBytes(chunks, totalBytes);
             return {
               ok: true,
@@ -183,10 +172,6 @@ export async function readHeaderBlock(
               rawPrefix,
               reader,
             };
-          }
-          if (absPos >= maxBytes) {
-            await cancelReader(reader);
-            return { ok: false, errorCode: "header_block_too_large" };
           }
           state = b === CR ? LineState.AfterCR : LineState.LineContent;
           break;
@@ -197,9 +182,6 @@ export async function readHeaderBlock(
             lineStartPos = absPos + 1;
           } else if (b === CR) {
             state = LineState.AfterCR;
-          } else if (absPos >= maxBytes) {
-            await cancelReader(reader);
-            return { ok: false, errorCode: "header_block_too_large" };
           }
           break;
 
@@ -207,9 +189,6 @@ export async function readHeaderBlock(
           if (b === LF) {
             state = LineState.LineStart;
             lineStartPos = absPos + 1;
-          } else if (absPos >= maxBytes) {
-            await cancelReader(reader);
-            return { ok: false, errorCode: "header_block_too_large" };
           } else {
             state = b === CR ? LineState.AfterCR : LineState.LineContent;
           }
@@ -230,7 +209,9 @@ export async function readHeaderBlock(
  * and non-ftext header names (including obsolete whitespace before ':').
  */
 function parseAndUnfoldHeaders(headerBytes: Uint8Array): HeaderField[] | null {
-  const text = new TextDecoder("utf-8", { fatal: false }).decode(headerBytes);
+  const text = new TextDecoder("utf-8", { fatal: false, ignoreBOM: true }).decode(
+    headerBytes,
+  );
   if (text.includes("\0")) return null;
 
   const lines: string[] = [];
