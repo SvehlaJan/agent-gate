@@ -1,7 +1,6 @@
-import { DurableObject } from "cloudflare:workers";
 import type { Env } from "./types";
 
-export class GateDO extends DurableObject<Env> {}
+export { GateDO } from "./gate-do";
 
 export default {
   async fetch(): Promise<Response> {

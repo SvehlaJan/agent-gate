@@ -1,3 +1,5 @@
+import type { GateDO } from "./gate-do";
+
 export type Collection = "inbox" | "vault";
 
 export type EnvelopeAlg = "A256GCM" | "RSA-OAEP-256+A256GCM";
@@ -5,7 +7,7 @@ export type EnvelopeAlg = "A256GCM" | "RSA-OAEP-256+A256GCM";
 export type AccessRequestStatus = "pending" | "approved" | "denied";
 
 export interface Env {
-  GATE_DO: DurableObjectNamespace;
+  GATE_DO: DurableObjectNamespace<GateDO>;
   BLOBS: R2Bucket;
 
   // [vars] (docs/ARCHITECTURE.md §12)
@@ -101,7 +103,7 @@ export interface DownloadTokenMeta {
   agentId: string;
   collection: Collection;
   blobKey: string;
-  itemKey: Uint8Array;
+  itemKey: Uint8Array | null;
   iv: string;
   itemId: string;
   attIndex: number;
@@ -109,6 +111,85 @@ export interface DownloadTokenMeta {
   contentType: string;
   size: number;
   expiresAt: number;
+}
+
+export type MintDownloadTokenInput = Omit<DownloadTokenMeta, "expiresAt">;
+
+export interface PublicDownloadMeta {
+  agentId: string;
+  collection: Collection;
+  blobKey: string;
+  itemKey: string | null;
+  iv: string;
+  itemId: string;
+  attIndex: number;
+  filename: string;
+  contentType: string;
+  size: number;
+}
+
+export interface PutItemInput {
+  id: string;
+  collection: Collection;
+  tags: string[];
+  metadata: ItemMetadata | null;
+  summary: SealedSummaryEnvelope | null;
+  messageIdHmac: string;
+  attachmentCount: number;
+  createdAt: number;
+  body: SealedBodyEnvelope;
+}
+
+export interface TagsListResult {
+  inbox: { total: number; tags: Record<string, number> };
+  vault: { total: number; tags: Record<string, number> };
+}
+
+export interface InboxListParams {
+  tags?: string[];
+  from?: string;
+  q?: string;
+  since?: number;
+  until?: number;
+  has_attachments?: boolean;
+  before?: string;
+  after?: string;
+  limit?: number;
+}
+
+export interface InboxListItem {
+  id: string;
+  created_at: number;
+  tags: string[];
+  metadata: ItemMetadata;
+}
+
+export interface InboxListResult {
+  items: InboxListItem[];
+  next_before: string | null;
+}
+
+export type InlineCandidateAttachment = AttachmentDescriptor;
+
+export interface InboxReadDoItem {
+  id: string;
+  created_at: number;
+  tags: string[];
+  content: {
+    headers: ItemHeaders;
+    forwarded_from: string | null;
+    text: string | null;
+    html: string | null;
+  };
+  has_html: boolean;
+  inline_candidates: InlineCandidateAttachment[];
+  downloadable_attachments: DownloadableAttachment[];
+}
+
+export interface InboxReadDoResult {
+  items: InboxReadDoItem[];
+  missing: string[];
+  truncated: string[];
 }
 
 export interface InlineAttachment {
