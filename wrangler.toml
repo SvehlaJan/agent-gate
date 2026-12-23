@@ -1,0 +1,30 @@
+name = "agent-gate"
+main = "src/index.ts"
+compatibility_date = "2026-11-28"
+workers_dev = false
+preview_urls = false
+
+[observability]
+enabled = true
+
+[observability.logs]
+invocation_logs = false
+
+[[durable_objects.bindings]]
+name = "GATE_DO"
+class_name = "GateDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["GateDO"]
+
+[[r2_buckets]]
+binding = "BLOBS"
+bucket_name = "agent-gate-blobs-dev"
+
+[vars]
+PUBLIC_BASE_URL = "http://127.0.0.1:3000"
+DO_LOCATION_HINT = "weur"
+MAX_RAW_EMAIL_BYTES = "15728640"
+NOTIFY_ON_ERRORS = "false"
+LOG_ENABLED = "true"
