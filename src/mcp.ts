@@ -311,7 +311,45 @@ async function readBodyWithLimit(
   return { ok: true, bytes: out };
 }
 
-function parseStrictIso8601(value: string): number | null {
+const MS_PER_DAY = 86_400_000;
+const TAGS_LIST_ALLOWED_KEYS: ReadonlySet<string> = new Set();
+const INBOX_LIST_ALLOWED_KEYS: ReadonlySet<string> = new Set([
+  "tags",
+  "from",
+  "q",
+  "since",
+  "until",
+  "has_attachments",
+  "after",
+  "before",
+  "limit",
+]);
+const INBOX_READ_ALLOWED_KEYS: ReadonlySet<string> = new Set([
+  "ids",
+  "include_html",
+]);
+
+function checkAllowedKeys(
+  args: Record<string, unknown>,
+  allowed: ReadonlySet<string>,
+): { ok: true } | { ok: false; error: string; hint: string } {
+  const unknownCount = Object.keys(args).filter((k) => !allowed.has(k)).length;
+  if (unknownCount === 0) return { ok: true };
+  const hint =
+    allowed.size === 0
+      ? "This tool accepts no arguments; pass {}."
+      : `Allowed arguments: ${[...allowed].join(", ")}.`;
+  return {
+    ok: false,
+    error: `Unrecognized argument(s) (${unknownCount}) not allowed by schema.`,
+    hint,
+  };
+}
+
+function parseStrictIso8601(
+  value: string,
+  endOfDayIfDateOnly = false,
+): number | null {
   const match = STRICT_ISO_RE.exec(value);
   if (!match) return null;
 
@@ -329,7 +367,8 @@ function parseStrictIso8601(value: string): number | null {
     return null;
   }
 
-  if (match[4] !== undefined) {
+  const isDateOnly = match[4] === undefined;
+  if (!isDateOnly) {
     const hour = Number(match[4]);
     const minute = Number(match[5]);
     const second = match[6] !== undefined ? Number(match[6]) : 0;
@@ -343,12 +382,16 @@ function parseStrictIso8601(value: string): number | null {
   }
 
   const ts = Date.parse(value);
-  return Number.isFinite(ts) ? ts : null;
+  if (!Number.isFinite(ts)) return null;
+  return isDateOnly && endOfDayIfDateOnly ? ts + MS_PER_DAY - 1 : ts;
 }
 
 function parseInboxListArgs(
   args: Record<string, unknown>,
 ): { ok: true; params: InboxListParams } | { ok: false; error: string; hint: string } {
+  const keysCheck = checkAllowedKeys(args, INBOX_LIST_ALLOWED_KEYS);
+  if (!keysCheck.ok) return keysCheck;
+
   const params: InboxListParams = {};
 
   if (args.tags !== undefined) {
@@ -422,7 +465,7 @@ function parseInboxListArgs(
         hint: "Use format YYYY-MM-DD or YYYY-MM-DDTHH:mm:ssZ.",
       };
     }
-    const parsed = parseStrictIso8601(args.until);
+    const parsed = parseStrictIso8601(args.until, true);
     if (parsed === null) {
       return {
         ok: false,
@@ -496,6 +539,9 @@ function parseInboxListArgs(
 function parseInboxReadArgs(
   args: Record<string, unknown>,
 ): { ok: true; ids: string[]; include_html: boolean } | { ok: false; error: string; hint: string } {
+  const keysCheck = checkAllowedKeys(args, INBOX_READ_ALLOWED_KEYS);
+  if (!keysCheck.ok) return keysCheck;
+
   if (
     !Array.isArray(args.ids) ||
     args.ids.length < 1 ||
@@ -725,6 +771,16 @@ export async function handleMcp(
 
   const rawId = parsed.id;
   if (typeof rawId !== "string" && typeof rawId !== "number" && rawId !== null) {
+    logEvent(config, {
+      traceId,
+      event: "mcp.call",
+      outcome: "reject",
+      errorCode: "invalid_request",
+      agentId,
+      status: 400,
+      ipTag,
+      durationMs: Date.now() - startedAt,
+    });
     return rpcError(null, -32600, "Invalid Request id", traceId, 400);
   }
   const rpcId: JsonRpcId = rawId;
@@ -802,10 +858,30 @@ export async function handleMcp(
 
   const toolName = params.name;
   if (typeof toolName !== "string") {
+    logEvent(config, {
+      traceId,
+      event: "mcp.call",
+      outcome: "reject",
+      errorCode: "invalid_params",
+      agentId,
+      status: 200,
+      ipTag,
+      durationMs: Date.now() - startedAt,
+    });
     return rpcError(rpcId, -32602, "Invalid params: missing tool name", traceId, 200);
   }
 
   if (params.arguments !== undefined && !isPlainObject(params.arguments)) {
+    logEvent(config, {
+      traceId,
+      event: "mcp.call",
+      outcome: "reject",
+      errorCode: "invalid_params",
+      agentId,
+      status: 200,
+      ipTag,
+      durationMs: Date.now() - startedAt,
+    });
     return toolError(
       rpcId,
       "Tool arguments must be a JSON object.",
@@ -816,6 +892,21 @@ export async function handleMcp(
   const toolArgs = (params.arguments ?? {}) as Record<string, unknown>;
 
   if (toolName === "tags_list") {
+    const keysCheck = checkAllowedKeys(toolArgs, TAGS_LIST_ALLOWED_KEYS);
+    if (!keysCheck.ok) {
+      logEvent(config, {
+        traceId,
+        event: "mcp.call",
+        outcome: "reject",
+        errorCode: "invalid_params",
+        agentId,
+        toolName,
+        status: 200,
+        ipTag,
+        durationMs: Date.now() - startedAt,
+      });
+      return toolError(rpcId, keysCheck.error, keysCheck.hint, traceId);
+    }
     const result = await doStub.tagsList();
     logEvent(config, {
       traceId,
@@ -1084,14 +1175,14 @@ export async function handleMcp(
     outcome: "reject",
     errorCode: "unknown_tool",
     agentId,
-    toolName,
+    toolName: "unknown",
     status: 200,
     ipTag,
     durationMs: Date.now() - startedAt,
   });
   return toolError(
     rpcId,
-    `Unknown tool '${toolName}'.`,
+    "Unknown tool.",
     "Available tools: tags_list, inbox_list, inbox_read, vault_request, vault_result.",
     traceId,
   );

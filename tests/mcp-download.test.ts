@@ -731,3 +731,184 @@ describe("Inbox tools, inline attachment budget, and single-use /d/:token", () =
     expect(res.headers.get("X-Content-Type-Options")).toBe("nosniff");
   });
 });
+
+describe("Fix Round 1 review regressions", () => {
+  it("never logs or echoes attacker-supplied unknown tool names", async () => {
+    const marker = "SECRET_EXFIL_MARKER_123";
+    const capture = captureLogs();
+    try {
+      const { rpc, payload } = await callTool(marker, {});
+      expect(rpc.result?.isError).toBe(true);
+      expect(payload.traceId).toMatch(/^[0-9a-f]{8}$/);
+      expect(String(payload.error)).not.toContain(marker);
+      expect(JSON.stringify(capture.logs)).not.toContain(marker);
+      const logLine = capture.logs.find((l) => l.traceId === payload.traceId);
+      expect(logLine).toBeDefined();
+      expect(logLine?.event).toBe("mcp.call");
+      expect(logLine?.outcome).toBe("reject");
+      expect(logLine?.errorCode).toBe("unknown_tool");
+      expect(logLine?.toolName).toBe("unknown");
+    } finally {
+      capture.restore();
+    }
+  });
+
+  it("treats date-only until (YYYY-MM-DD) as inclusive end-of-day UTC", async () => {
+    const stub = getGateStub();
+    const { importAesKey, sealInboxBody } = await import("../src/crypto");
+    const aesKey = await importAesKey(new Uint8Array(32), ["encrypt"]);
+    const id = `01900000-0000-7000-8000-${String(++seq).padStart(12, "0")}`;
+    const midDayMs = Date.parse("2026-06-15T12:34:56.789Z");
+    const sealed = await sealInboxBody(
+      aesKey,
+      id,
+      JSON.stringify({
+        headers: {
+          from: "owner@example.com",
+          to: "inbox+dates@example.com",
+          subject: "Mid-day UTC check",
+          date: "2026-06-15T12:34:56.789Z",
+          message_id: `<date-${seq}@example.com>`,
+        },
+        forwarded_from: null,
+        text: "Mid-day body.",
+        html: null,
+        attachments: [],
+      }),
+    );
+
+    const put = await stub.putItem({
+      id,
+      collection: "inbox",
+      tags: ["datecheck"],
+      metadata: {
+        from: "owner@example.com",
+        forwarded_from: null,
+        subject: "Mid-day UTC check",
+        date: "2026-06-15T12:34:56.789Z",
+        attachments: [],
+      },
+      summary: null,
+      messageIdHmac: `hmac-datecheck-${seq}`,
+      attachmentCount: 0,
+      createdAt: midDayMs,
+      body: sealed,
+    });
+    expect(put.ok).toBe(true);
+
+    const sameDay = await callTool("inbox_list", {
+      tags: ["datecheck"],
+      since: "2026-06-15",
+      until: "2026-06-15",
+    });
+    expect(sameDay.rpc.result?.isError).toBeUndefined();
+    const items = sameDay.payload.items as Array<{ id: string }>;
+    expect(items.map((i) => i.id)).toEqual([id]);
+
+    const prevDay = await callTool("inbox_list", {
+      tags: ["datecheck"],
+      since: "2026-06-14",
+      until: "2026-06-14",
+    });
+    expect(prevDay.rpc.result?.isError).toBeUndefined();
+    expect(prevDay.payload.items).toEqual([]);
+  });
+
+  it("emits allowlisted mcp.call reject logs for invalid request id, missing tool name, and non-object arguments", async () => {
+    const capture = captureLogs();
+    try {
+      // 1. Invalid Request id
+      const badIdRes = await mcpPost({
+        jsonrpc: "2.0",
+        id: { nested: true },
+        method: "ping",
+      });
+      expect(badIdRes.status).toBe(400);
+      const badIdRpc = (await badIdRes.json()) as {
+        error: { data: { traceId: string } };
+      };
+      const badIdLog = capture.logs.find(
+        (l) => l.traceId === badIdRpc.error.data.traceId,
+      );
+      expect(badIdLog).toBeDefined();
+      expect(badIdLog?.event).toBe("mcp.call");
+      expect(badIdLog?.outcome).toBe("reject");
+      expect(badIdLog?.errorCode).toBe("invalid_request");
+      expect(badIdLog?.status).toBe(400);
+      expect(badIdLog?.agentId).toBe("agent-alpha");
+      expect(badIdLog?.toolName).toBeUndefined();
+
+      // 2. Missing tool name
+      const missingNameRes = await mcpPost({
+        jsonrpc: "2.0",
+        id: ++seq,
+        method: "tools/call",
+        params: {},
+      });
+      expect(missingNameRes.status).toBe(200);
+      const missingNameRpc = (await missingNameRes.json()) as {
+        error: { data: { traceId: string } };
+      };
+      const missingNameLog = capture.logs.find(
+        (l) => l.traceId === missingNameRpc.error.data.traceId,
+      );
+      expect(missingNameLog).toBeDefined();
+      expect(missingNameLog?.event).toBe("mcp.call");
+      expect(missingNameLog?.outcome).toBe("reject");
+      expect(missingNameLog?.errorCode).toBe("invalid_params");
+      expect(missingNameLog?.status).toBe(200);
+      expect(missingNameLog?.agentId).toBe("agent-alpha");
+      expect(missingNameLog?.toolName).toBeUndefined();
+
+      // 3. Non-object tool arguments (with attacker-controlled name)
+      const nonObjRes = await mcpPost({
+        jsonrpc: "2.0",
+        id: ++seq,
+        method: "tools/call",
+        params: { name: "UNVALIDATED_TOOL_SECRET", arguments: "not-an-object" },
+      });
+      expect(nonObjRes.status).toBe(200);
+      const nonObjRpc = (await nonObjRes.json()) as {
+        result: { isError: boolean; content: Array<{ text: string }> };
+      };
+      expect(nonObjRpc.result.isError).toBe(true);
+      const nonObjPayload = JSON.parse(nonObjRpc.result.content[0].text) as {
+        traceId: string;
+      };
+      const nonObjLog = capture.logs.find(
+        (l) => l.traceId === nonObjPayload.traceId,
+      );
+      expect(nonObjLog).toBeDefined();
+      expect(nonObjLog?.event).toBe("mcp.call");
+      expect(nonObjLog?.outcome).toBe("reject");
+      expect(nonObjLog?.errorCode).toBe("invalid_params");
+      expect(nonObjLog?.status).toBe(200);
+      expect(nonObjLog?.agentId).toBe("agent-alpha");
+      expect(nonObjLog?.toolName).toBeUndefined();
+      expect(JSON.stringify(capture.logs)).not.toContain("UNVALIDATED_TOOL_SECRET");
+    } finally {
+      capture.restore();
+    }
+  });
+
+  it("rejects unrecognized tool arguments despite additionalProperties: false", async () => {
+    const extraTags = await callTool("tags_list", { extra: 1 });
+    expect(extraTags.rpc.result?.isError).toBe(true);
+    expect(extraTags.payload.traceId).toMatch(/^[0-9a-f]{8}$/);
+    expect(String(extraTags.payload.error)).toMatch(/unknown|unexpected|unrecognized/i);
+
+    const extraList = await callTool("inbox_list", { tag: "travel" });
+    expect(extraList.rpc.result?.isError).toBe(true);
+    expect(extraList.payload.traceId).toMatch(/^[0-9a-f]{8}$/);
+    expect(String(extraList.payload.hint)).toContain("tags");
+    expect(String(extraList.payload.hint)).toContain("limit");
+
+    const extraRead = await callTool("inbox_read", {
+      ids: ["abc"],
+      includeHtml: true,
+    });
+    expect(extraRead.rpc.result?.isError).toBe(true);
+    expect(extraRead.payload.traceId).toMatch(/^[0-9a-f]{8}$/);
+    expect(String(extraRead.payload.hint)).toContain("include_html");
+  });
+});
