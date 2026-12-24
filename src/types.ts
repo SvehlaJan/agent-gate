@@ -302,3 +302,34 @@ export type VaultClaimResult =
   | { status: "expired" }
   | { status: "not_found" }
   | { status: "disabled" };
+
+export type ItemsListEntry =
+  | {
+      id: string;
+      collection: "inbox";
+      tags: string[];
+      created_at: number;
+      attachment_count: number;
+      metadata: ItemMetadata;
+    }
+  | {
+      id: string;
+      collection: "vault";
+      tags: string[];
+      created_at: number;
+      attachment_count: number;
+      wrappedKey: string;
+      summary: SealedPayload;
+    };
+
+export interface ItemsListResult {
+  agentsEnabled: boolean;
+  items: ItemsListEntry[];
+  next_before: string | null;
+}
+
+export interface ItemDeleteInfo {
+  id: string;
+  collection: Collection;
+  attachmentCount: number;
+}

@@ -23,6 +23,7 @@ import {
 import { routeRecipient } from "./ingest/route";
 import { readHeaderBlock, verifyHeaders } from "./ingest/verify";
 import { generateTraceId, logEvent } from "./log";
+import { sendThrottledErrorAlert } from "./telegram";
 import type {
   AppConfig,
   AttachmentDescriptor,
@@ -142,41 +143,12 @@ async function alertPostAuthError(
   errorCode: string,
   sizes: ErrorSizes,
 ): Promise<void> {
-  const botToken = config.telegramBotToken.trim();
-  const chatId = config.telegramChatId.trim();
-  if (!config.notifyOnErrors || !botToken || !chatId) {
-    return;
-  }
-  try {
-    const shouldSend = await doStub.shouldSendErrorAlert(
-      `email.ingest:${errorCode}`,
-    );
-    if (!shouldSend) return;
-
-    const parts: string[] = [`⚠️ email.ingest ${errorCode}`];
-    if (sizes.rawSize !== undefined) parts.push(`rawSize=${sizes.rawSize}`);
-    if (sizes.contentBytes !== undefined) {
-      parts.push(`contentBytes=${sizes.contentBytes}`);
-    }
-    if (sizes.attachmentBytes !== undefined) {
-      parts.push(`attachmentBytes=${sizes.attachmentBytes}`);
-    }
-
-    const url = `${config.telegramApiBase}/bot${botToken}/sendMessage`;
-    const res = await fetchFn(url, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        chat_id: chatId,
-        text: parts.join(" "),
-        link_preview_options: { is_disabled: true },
-      }),
-      signal: AbortSignal.timeout(5000),
-    });
-    await res.body?.cancel().catch(() => {});
-  } catch {
-    // Notification failures must never crash ingest or hide the rejection.
-  }
+  await sendThrottledErrorAlert(
+    config,
+    doStub,
+    { event: "email.ingest", errorCode, sizes },
+    fetchFn,
+  );
 }
 
 /**

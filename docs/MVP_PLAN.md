@@ -6,8 +6,8 @@ Build the thinnest end-to-end path first, deploy it, use it, and harden where re
 |---|---|---|---|
 | **Phase 0** | Live Cloudflare Email Routing & CPU spike | Spoof bypass reproduced; header order & CPU measured | ✅ Done (2026-12-22) |
 | **Phase 1** | Walking skeleton (`inbox` + R2 attachments + MCP + `/d/:token`) | Real newsletter, `.ics`, PDF & 8–10 MB benchmark read by agents | ✅ Done (2026-12-23) |
-| **Phase 2** | Zero-knowledge `vault` (`/setup`, `/approve/:id`, Telegram, long-poll) | Phone unlock → pick PDF invoice → agent downloads once; 4-min keepalive check | Next |
-| **Phase 3** | Operations (`/items`, Kill Switch, throttled error alerts) | Delete-order verified; Kill Switch wakes waits & revokes live URLs | Planned |
+| **Phase 2** | Zero-knowledge `vault` (`/setup`, `/approve/:id`, Telegram, long-poll) | Phone unlock → pick PDF invoice → agent downloads once; 4-min keepalive check | ✅ Done (2026-12-24) |
+| **Phase 3** | Operations (`/items`, Kill Switch, throttled error alerts) | Delete-order verified; Kill Switch wakes waits & revokes live URLs | ✅ Done (2026-12-24) |
 
 ---
 
@@ -51,7 +51,7 @@ Confirmed on live Cloudflare Email Routing: Cloudflare's `Authentication-Results
 
 ---
 
-## Phase 2: Vault (setup, unlock, request, approve, release)
+## Phase 2: Vault ✅ (done 2026-12-24)
 
 **Goal:** forward an invoice with a PDF to `vault+tax+invoice@…` → an agent checks `tags_list`, calls `vault_request({ reason, tags: ["tax"] })` → a Telegram ping → you unlock on your phone, pick the item, approve → the agent receives the email text and downloads the decrypted PDF once via `/d/:token`.
 
@@ -85,7 +85,7 @@ Confirmed on live Cloudflare Email Routing: Cloudflare's `Authentication-Results
 
 ---
 
-## Phase 3: Items page and operations
+## Phase 3: Items page and operations ✅ (done 2026-12-24)
 
 **Deliverables:** the `/items` page (one flat, filterable list of both collections reading `items` only, Delete per row deleting blobs via `BlobStore` *before* atomically deleting `item_bodies` + `items`, Kill Switch toggle immediately wiping RAM releases/download tokens and waking waiters with `403`) with its APIs (§9); throttled post-auth/limit-hit/5xx-only `NOTIFY_ON_ERRORS` alerts (§10).
 

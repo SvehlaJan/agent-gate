@@ -1,3 +1,4 @@
+import type { GateDO } from "./gate-do";
 import { logEvent } from "./log";
 import type { AppConfig } from "./types";
 
@@ -117,5 +118,64 @@ export async function sendApprovalPing(
       durationMs: Date.now() - startedAt,
     });
     return { ok: false, errorCode: "telegram_network_error" };
+  }
+}
+
+export interface ErrorAlertSizes {
+  rawSize?: number;
+  contentBytes?: number;
+  attachmentBytes?: number;
+}
+
+/**
+ * Throttled Telegram error alert (docs/ARCHITECTURE.md §10).
+ * Only called for post-auth ingest failures and unexpected 5xx errors — never 4xx or spoofs.
+ */
+export async function sendThrottledErrorAlert(
+  config: AppConfig,
+  doStub: DurableObjectStub<GateDO>,
+  params: {
+    event: string;
+    errorCode: string;
+    sizes?: ErrorAlertSizes;
+  },
+  fetchFn: typeof fetch = fetch,
+): Promise<void> {
+  const botToken = config.telegramBotToken.trim();
+  const chatId = config.telegramChatId.trim();
+  if (!config.notifyOnErrors || !botToken || !chatId) {
+    return;
+  }
+  try {
+    const shouldSend = await doStub.shouldSendErrorAlert(
+      `${params.event}:${params.errorCode}`,
+    );
+    if (!shouldSend) return;
+
+    const parts: string[] = [`⚠️ ${params.event} ${params.errorCode}`];
+    if (params.sizes?.rawSize !== undefined) {
+      parts.push(`rawSize=${params.sizes.rawSize}`);
+    }
+    if (params.sizes?.contentBytes !== undefined) {
+      parts.push(`contentBytes=${params.sizes.contentBytes}`);
+    }
+    if (params.sizes?.attachmentBytes !== undefined) {
+      parts.push(`attachmentBytes=${params.sizes.attachmentBytes}`);
+    }
+
+    const url = `${config.telegramApiBase}/bot${botToken}/sendMessage`;
+    const res = await fetchFn(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        chat_id: chatId,
+        text: parts.join(" "),
+        link_preview_options: { is_disabled: true },
+      }),
+      signal: AbortSignal.timeout(5000),
+    });
+    await res.body?.cancel().catch(() => {});
+  } catch {
+    // Notification failures must never crash handlers or mask the original error.
   }
 }

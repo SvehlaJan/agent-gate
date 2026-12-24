@@ -102,6 +102,7 @@ describe("Web assets, /setup, and /api/auth/*", () => {
       ["/assets/crypto.js", "application/javascript"],
       ["/assets/setup.js", "application/javascript"],
       ["/assets/approve.js", "application/javascript"],
+      ["/assets/items.js", "application/javascript"],
     ] as const) {
       const res = await worker.fetch(
         new Request(`${PUBLIC_ORIGIN}${path}`),

@@ -1,10 +1,16 @@
-import { R2BlobStore } from "./blobs";
+import { type BlobStore, R2BlobStore } from "./blobs";
 import { parseConfig } from "./config";
 import { buildAad, fromBase64Url, importAesKey, openBytes } from "./crypto";
 import type { GateDO } from "./gate-do";
 import { sanitizeAttachmentFilename } from "./ingest/forward";
 import { computeIpTag, logEvent } from "./log";
+import { sendThrottledErrorAlert } from "./telegram";
 import type { AppConfig, Env } from "./types";
+
+export interface DownloadDeps {
+  blobStore?: BlobStore;
+  fetchFn?: typeof fetch;
+}
 
 const TOKEN_RE = /^[A-Za-z0-9_-]{32,128}$/;
 const MIME_TOKEN_RE =
@@ -51,8 +57,10 @@ export async function handleDownload(
   token: string,
   env: Env,
   traceId: string,
+  deps?: DownloadDeps,
 ): Promise<Response> {
   const startedAt = Date.now();
+  const fetchFn = deps?.fetchFn ?? fetch;
   let config: AppConfig;
   try {
     config = parseConfig(env);
@@ -134,7 +142,7 @@ export async function handleDownload(
   }
 
   const { meta } = claim;
-  const blobStore = new R2BlobStore(env.BLOBS);
+  const blobStore = deps?.blobStore ?? new R2BlobStore(env.BLOBS);
   const blobStart = Date.now();
   let ciphertext: Uint8Array | null;
   try {
@@ -154,6 +162,12 @@ export async function handleDownload(
       ipTag,
       durationMs: Date.now() - startedAt,
     });
+    await sendThrottledErrorAlert(
+      config,
+      doStub,
+      { event: "attachment.download", errorCode: "blob_get_failed" },
+      fetchFn,
+    );
     return jsonError("Internal server error", traceId, 500);
   }
   const blobMs = Date.now() - blobStart;
@@ -208,6 +222,12 @@ export async function handleDownload(
       ipTag,
       durationMs: Date.now() - startedAt,
     });
+    await sendThrottledErrorAlert(
+      config,
+      doStub,
+      { event: "attachment.download", errorCode: "decrypt_failed" },
+      fetchFn,
+    );
     return jsonError("Internal server error", traceId, 500);
   } finally {
     vaultItemKeyBytes?.fill(0);

@@ -12,6 +12,7 @@ import type {
   AppConfig,
   ApproveContextResult,
   ApproveItemSummary,
+  Collection,
   DownloadableAttachment,
   DownloadTokenMeta,
   Env,
@@ -22,8 +23,11 @@ import type {
   InboxReadDoResult,
   InlineCandidateAttachment,
   ItemContent,
+  ItemDeleteInfo,
   ItemHeaders,
   ItemMetadata,
+  ItemsListEntry,
+  ItemsListResult,
   KdfParams,
   MintDownloadTokenInput,
   PublicDownloadMeta,
@@ -1747,5 +1751,145 @@ export class GateDO extends DurableObject<Env> {
       status: 200,
       headers: { "Content-Type": "application/json" },
     });
+  }
+
+  /**
+   * Lists inbox and vault items newest-first reading `items` only (never `item_bodies`).
+   */
+  async listAllItems(
+    params: {
+      collection?: Collection;
+      tag?: string;
+      before?: string;
+      limit?: number;
+    } = {},
+  ): Promise<ItemsListResult> {
+    this.cleanup();
+
+    const rawLimit =
+      typeof params.limit === "number" && Number.isFinite(params.limit)
+        ? params.limit
+        : 50;
+    const limit = Math.min(
+      LIMITS.APPROVE_PAGE_SIZE,
+      Math.max(1, Math.trunc(rawLimit)),
+    );
+
+    const conditions: string[] = [];
+    const bindings: SqlStorageValue[] = [];
+    if (params.collection === "inbox" || params.collection === "vault") {
+      conditions.push("collection = ?");
+      bindings.push(params.collection);
+    }
+    if (params.before !== undefined) {
+      conditions.push("id < ?");
+      bindings.push(params.before);
+    }
+
+    const where = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+    const sql = `SELECT id, collection, tags_json, metadata_json, summary_json, attachment_count, created_at
+      FROM items
+      ${where}
+      ORDER BY id DESC`;
+
+    const tagNeedle = params.tag ? params.tag.toLowerCase() : null;
+    const items: ItemsListEntry[] = [];
+    let hasMore = false;
+
+    interface ListRow extends Record<string, SqlStorageValue> {
+      id: string;
+      collection: string;
+      tags_json: string;
+      metadata_json: string | null;
+      summary_json: string | null;
+      attachment_count: number;
+      created_at: number;
+    }
+
+    for (const row of this.ctx.storage.sql.exec<ListRow>(sql, ...bindings)) {
+      const tags = JSON.parse(row.tags_json) as string[];
+      if (tagNeedle && !tags.some((t) => t.toLowerCase() === tagNeedle)) {
+        continue;
+      }
+      if (row.collection === "inbox" && row.metadata_json !== null) {
+        items.push({
+          id: row.id,
+          collection: "inbox",
+          tags,
+          created_at: row.created_at,
+          attachment_count: row.attachment_count,
+          metadata: JSON.parse(row.metadata_json) as ItemMetadata,
+        });
+      } else if (row.collection === "vault" && row.summary_json !== null) {
+        const envObj = JSON.parse(row.summary_json) as SealedSummaryEnvelope;
+        items.push({
+          id: row.id,
+          collection: "vault",
+          tags,
+          created_at: row.created_at,
+          attachment_count: row.attachment_count,
+          wrappedKey: envObj.wrappedKey,
+          summary: envObj.summary,
+        });
+      } else {
+        continue;
+      }
+
+      if (items.length > limit) {
+        items.pop();
+        hasMore = true;
+        break;
+      }
+    }
+
+    return {
+      agentsEnabled: this.isAgentsEnabledSync(),
+      items,
+      next_before: hasMore ? items[items.length - 1].id : null,
+    };
+  }
+
+  async getItemDeleteInfo(itemId: string): Promise<ItemDeleteInfo | null> {
+    this.cleanup();
+    const rows = this.ctx.storage.sql
+      .exec<{ id: string; collection: string; attachment_count: number }>(
+        "SELECT id, collection, attachment_count FROM items WHERE id = ? LIMIT 1",
+        itemId,
+      )
+      .toArray();
+    if (rows.length === 0) return null;
+    const row = rows[0];
+    if (row.collection !== "inbox" && row.collection !== "vault") {
+      return null;
+    }
+    return {
+      id: row.id,
+      collection: row.collection,
+      attachmentCount: row.attachment_count,
+    };
+  }
+
+  /**
+   * Atomically deletes item_bodies + items rows (called only AFTER BlobStore deletes succeed).
+   */
+  async deleteItem(itemId: string): Promise<boolean> {
+    this.cleanup();
+    let deleted = false;
+    this.ctx.storage.transactionSync(() => {
+      const exists = this.ctx.storage.sql
+        .exec<{ hit: number }>(
+          "SELECT 1 AS hit FROM items WHERE id = ? LIMIT 1",
+          itemId,
+        )
+        .toArray();
+      if (exists.length === 0) return;
+      this.ctx.storage.sql.exec(
+        "DELETE FROM item_bodies WHERE item_id = ?",
+        itemId,
+      );
+      this.ctx.storage.sql.exec("DELETE FROM items WHERE id = ?", itemId);
+      deleted = true;
+    });
+    return deleted;
   }
 }

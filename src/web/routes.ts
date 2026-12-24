@@ -1,7 +1,9 @@
 import { APPROVE_JS } from "../assets/approve-js";
 import { CRYPTO_JS } from "../assets/crypto-js";
+import { ITEMS_JS } from "../assets/items-js";
 import { SETUP_JS } from "../assets/setup-js";
 import { APP_CSS } from "../assets/styles";
+import { type BlobStore, R2BlobStore } from "../blobs";
 import { LIMITS, parseConfig } from "../config";
 import {
   fromBase64Url,
@@ -12,7 +14,8 @@ import {
 } from "../crypto";
 import type { GateDO } from "../gate-do";
 import { computeIpTag, logEvent } from "../log";
-import type { AppConfig, Env } from "../types";
+import { sendThrottledErrorAlert } from "../telegram";
+import type { AppConfig, Collection, Env } from "../types";
 import {
   assetResponse,
   checkMutatingOriginAndContentType,
@@ -99,6 +102,58 @@ const APPROVE_PAGE_BODY = `
   </div>
 </div>`;
 
+const ITEMS_PAGE_BODY = `
+<main class="wrap">
+  <h1>agent-gate Items &amp; Controls</h1>
+  <section id="unlock-section" class="card">
+    <div id="unlock-status" class="banner hidden" role="status"></div>
+    <form id="unlock-form">
+      <label for="username">Username</label>
+      <input id="username" name="username" type="text" value="gate" readonly autocomplete="username">
+      <label for="passphrase">Vault Passphrase</label>
+      <input id="passphrase" name="password" type="password" autocomplete="current-password" required placeholder="Unlock with your password manager">
+      <button id="unlock-submit" type="submit" class="primary">Unlock</button>
+    </form>
+  </section>
+
+  <section id="items-section" class="hidden">
+    <div class="card">
+      <div class="ks-row">
+        <span id="ks-badge" class="badge badge-ok">Agents: ENABLED</span>
+        <button id="ks-toggle-btn" type="button" class="danger">Disable Agents (Kill Switch)</button>
+      </div>
+    </div>
+
+    <div id="ops-status" class="banner hidden" role="status"></div>
+
+    <div class="card">
+      <div class="nav-row">
+        <select id="collection-select" aria-label="Collection">
+          <option value="">All collections</option>
+          <option value="inbox">Inbox</option>
+          <option value="vault">Vault</option>
+        </select>
+        <input id="tag-filter-input" type="text" placeholder="Filter tag (e.g. tax)" aria-label="Tag filter">
+        <button id="apply-filter-btn" type="button" class="small">Apply</button>
+      </div>
+      <label for="search-input">Search loaded items</label>
+      <input id="search-input" type="search" placeholder="Search subject, sender, or filename">
+    </div>
+
+    <div id="items-container"></div>
+    <div class="controls">
+      <button id="load-older-btn" type="button" class="hidden">Load older</button>
+    </div>
+  </section>
+</main>`;
+
+const TAG_RE = /^[a-z0-9-]{1,32}$/;
+
+export interface WebDeps {
+  blobStore?: BlobStore;
+  fetchFn?: typeof fetch;
+}
+
 function getSetupToken(config: AppConfig): string | null {
   const token = config.setupToken?.trim() ?? "";
   return token.length >= LIMITS.MIN_SETUP_TOKEN_CHARS ? token : null;
@@ -115,8 +170,10 @@ export async function handleWebRequest(
   url: URL,
   env: Env,
   traceId: string,
+  deps?: WebDeps,
 ): Promise<Response | null> {
   const { pathname } = url;
+  const fetchFn = deps?.fetchFn ?? fetch;
 
   // Worker-served static assets (guaranteed no-store + nosniff; never Workers Static Assets).
   if (pathname.startsWith("/assets/")) {
@@ -138,14 +195,27 @@ export async function handleWebRequest(
     if (pathname === "/assets/approve.js") {
       return assetResponse(APPROVE_JS, "application/javascript; charset=utf-8");
     }
+    if (pathname === "/assets/items.js") {
+      return assetResponse(ITEMS_JS, "application/javascript; charset=utf-8");
+    }
     return null;
   }
+
+  const isItemDeletePath =
+    pathname.startsWith("/api/items/") &&
+    !pathname.endsWith("/body") &&
+    pathname.slice("/api/items/".length).length > 0 &&
+    !pathname.slice("/api/items/".length).includes("/");
 
   const isKnownWebRoute =
     pathname === "/setup" ||
     pathname === "/api/setup" ||
     pathname === "/api/auth/kdf" ||
     pathname === "/api/auth/verify" ||
+    pathname === "/items" ||
+    pathname === "/api/items" ||
+    pathname === "/api/agents-enabled" ||
+    isItemDeletePath ||
     pathname.startsWith("/approve/") ||
     pathname.startsWith("/api/approve/") ||
     (pathname.startsWith("/api/items/") && pathname.endsWith("/body"));
@@ -578,6 +648,189 @@ export async function handleWebRequest(
       return jsonErr("Vault item not found", traceId, 404);
     }
     return jsonOk(body);
+  }
+
+  // GET /items (static shell only; leaks nothing before auth)
+  if (pathname === "/items") {
+    if (request.method !== "GET") {
+      return new Response(null, {
+        status: 405,
+        headers: { Allow: "GET", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" },
+      });
+    }
+    return renderHtmlPage({
+      title: "agent-gate — Items",
+      bodyHtml: ITEMS_PAGE_BODY,
+      scripts: ["/assets/crypto.js", "/assets/items.js"],
+    });
+  }
+
+  // GET /api/items?collection=&tag=&before=&limit=
+  if (pathname === "/api/items") {
+    if (request.method !== "GET") {
+      return new Response(null, {
+        status: 405,
+        headers: { Allow: "GET", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" },
+      });
+    }
+    const session = await verifyBearerSession(request, config);
+    if (!session.ok) {
+      return jsonErr("Unauthorized", traceId, 401);
+    }
+
+    const rawCollection = url.searchParams.get("collection");
+    let collection: Collection | undefined;
+    if (rawCollection !== null && rawCollection !== "") {
+      if (rawCollection !== "inbox" && rawCollection !== "vault") {
+        return jsonErr("collection must be 'inbox' or 'vault'", traceId, 400);
+      }
+      collection = rawCollection;
+    }
+
+    const rawTag = url.searchParams.get("tag");
+    let tag: string | undefined;
+    if (rawTag !== null && rawTag.trim() !== "") {
+      const normalized = rawTag.trim().toLowerCase();
+      if (!TAG_RE.test(normalized)) {
+        return jsonErr("Invalid tag format", traceId, 400);
+      }
+      tag = normalized;
+    }
+
+    const before = url.searchParams.get("before") || undefined;
+    const rawLimit = url.searchParams.get("limit");
+    let limit: number | undefined;
+    if (rawLimit !== null && rawLimit !== "") {
+      if (!/^\d+$/.test(rawLimit)) {
+        return jsonErr("limit must be a positive integer", traceId, 400);
+      }
+      const parsed = Number(rawLimit);
+      if (parsed < 1 || parsed > LIMITS.APPROVE_PAGE_SIZE) {
+        return jsonErr(
+          `limit must be between 1 and ${LIMITS.APPROVE_PAGE_SIZE}`,
+          traceId,
+          400,
+        );
+      }
+      limit = parsed;
+    }
+
+    const result = await doStub.listAllItems({ collection, tag, before, limit });
+    return jsonOk(result);
+  }
+
+  // DELETE /api/items/:id (delete blobs FIRST, then SQLite atomically)
+  if (isItemDeletePath) {
+    const itemId = pathname.slice("/api/items/".length);
+    if (request.method !== "DELETE") {
+      return new Response(null, {
+        status: 405,
+        headers: { Allow: "DELETE", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" },
+      });
+    }
+    const guard = checkMutatingOriginAndContentType(request, config, false);
+    if (!guard.ok) {
+      return jsonErr(guard.message, traceId, guard.status);
+    }
+    const session = await verifyBearerSession(request, config);
+    if (!session.ok) {
+      return jsonErr("Unauthorized", traceId, 401);
+    }
+
+    const info = await doStub.getItemDeleteInfo(itemId);
+    if (!info) {
+      return jsonErr("Item not found", traceId, 404);
+    }
+
+    const blobStore = deps?.blobStore ?? new R2BlobStore(env.BLOBS);
+    const blobStart = Date.now();
+    for (let i = 0; i < info.attachmentCount; i++) {
+      const key = `${info.collection}/${info.id}/${i}`;
+      try {
+        await blobStore.delete(key);
+      } catch {
+        const blobMs = Date.now() - blobStart;
+        logEvent(config, {
+          traceId,
+          event: "items.delete",
+          outcome: "reject",
+          errorCode: "blob_delete_failed",
+          itemId: info.id,
+          collection: info.collection,
+          attachmentCount: info.attachmentCount,
+          blobMs,
+          status: 500,
+          ipTag,
+          durationMs: Date.now() - startedAt,
+        });
+        await sendThrottledErrorAlert(
+          config,
+          doStub,
+          { event: "items.delete", errorCode: "blob_delete_failed" },
+          fetchFn,
+        );
+        return jsonErr("Failed to delete attachment blobs; item left intact for retry", traceId, 500);
+      }
+    }
+    const blobMs = Date.now() - blobStart;
+
+    const deleted = await doStub.deleteItem(info.id);
+    if (!deleted) {
+      return jsonErr("Item not found", traceId, 404);
+    }
+    logEvent(config, {
+      traceId,
+      event: "items.delete",
+      outcome: "ok",
+      itemId: info.id,
+      collection: info.collection,
+      deletedCount: 1,
+      attachmentCount: info.attachmentCount,
+      blobMs,
+      status: 200,
+      ipTag,
+      durationMs: Date.now() - startedAt,
+    });
+    return jsonOk({ ok: true, id: info.id });
+  }
+
+  // PUT /api/agents-enabled (Kill Switch)
+  if (pathname === "/api/agents-enabled") {
+    if (request.method !== "PUT") {
+      return new Response(null, {
+        status: 405,
+        headers: { Allow: "PUT", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" },
+      });
+    }
+    const guard = checkMutatingOriginAndContentType(request, config, true);
+    if (!guard.ok) {
+      return jsonErr(guard.message, traceId, guard.status);
+    }
+    const session = await verifyBearerSession(request, config);
+    if (!session.ok) {
+      return jsonErr("Unauthorized", traceId, 401);
+    }
+    const bodyRes = await readJsonBodyLimited(request);
+    if (!bodyRes.ok) {
+      return jsonErr(bodyRes.message, traceId, bodyRes.status);
+    }
+    const rawObj =
+      bodyRes.value && typeof bodyRes.value === "object" && !Array.isArray(bodyRes.value)
+        ? (bodyRes.value as Record<string, unknown>)
+        : {};
+    if (typeof rawObj.enabled !== "boolean") {
+      return jsonErr("enabled must be a boolean", traceId, 400);
+    }
+    await doStub.setAgentsEnabled(rawObj.enabled);
+    logEvent(config, {
+      traceId,
+      event: "agents.toggle",
+      outcome: "ok",
+      status: 200,
+      ipTag,
+      durationMs: Date.now() - startedAt,
+    });
+    return jsonOk({ ok: true, enabled: rawObj.enabled });
   }
 
   return null;

@@ -1,7 +1,10 @@
+import { parseConfig } from "./config";
 import { handleDownload } from "./download";
 import { handleEmail } from "./email";
+import type { GateDO } from "./gate-do";
 import { generateTraceId, logEvent } from "./log";
 import { handleMcp } from "./mcp";
+import { sendThrottledErrorAlert } from "./telegram";
 import type { Env } from "./types";
 import { handleWebRequest } from "./web/routes";
 
@@ -51,6 +54,18 @@ export default {
           durationMs: Date.now() - startedAt,
         },
       );
+      try {
+        const config = parseConfig(env);
+        const doStub = env.GATE_DO.get(env.GATE_DO.idFromName("gate"), {
+          locationHint: config.doLocationHint,
+        }) as DurableObjectStub<GateDO>;
+        await sendThrottledErrorAlert(config, doStub, {
+          event: "http.error",
+          errorCode: "internal_error",
+        });
+      } catch {
+        // Best-effort alert must never mask the 500 response.
+      }
       return jsonError("Internal server error", traceId, 500);
     }
   },
