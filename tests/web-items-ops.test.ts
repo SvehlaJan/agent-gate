@@ -664,4 +664,59 @@ describe("Phase 3: /items page, delete-blobs-first, Kill Switch, and throttled 5
     expect(dl404.status).toBe(404);
     expect(alerts).toHaveLength(1);
   });
+
+  it("purges live RAM download tokens and active releases when an item is deleted", async () => {
+    const testEnv = makeEnv();
+    const { publicKeyJwk } = await setupVault();
+    const blobs = new SpyBlobStore();
+    const session = await signSessionToken(testEnv.SESSION_SECRET, Date.now() + 60_000);
+    const stub = getGateStub();
+
+    const vaItem = await seedVaultItem(publicKeyJwk, blobs, ["tax"], "Purge Me");
+    const created = await stub.createAccessRequest({
+      agentId: "agent-alpha",
+      reason: "read before delete",
+      tags: ["tax"],
+      includeHtml: false,
+    });
+    if (!created.ok) throw new Error("expected ok");
+    const approved = await stub.submitDecision({
+      requestId: created.requestId,
+      decision: "approve",
+      items: [{ id: vaItem.id, itemKey: vaItem.itemKeyB64Url }],
+    });
+    expect(approved).toEqual({ ok: true, decision: "approved", itemCount: 1 });
+
+    // Mint a live download token referencing this item.
+    const liveToken = await stub.mintDownloadToken({
+      agentId: "agent-alpha",
+      collection: "vault",
+      blobKey: vaItem.blobKey,
+      itemKey: new Uint8Array(32),
+      iv: "AAAAAAAAAAAAAAAA",
+      itemId: vaItem.id,
+      attIndex: 0,
+      filename: "inv.pdf",
+      contentType: "application/pdf",
+      size: 10,
+    });
+
+    const delRes = await handleWebRequest(
+      new Request(`${PUBLIC_ORIGIN}/api/items/${vaItem.id}`, {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${session}`, Origin: PUBLIC_ORIGIN },
+      }),
+      new URL(`${PUBLIC_ORIGIN}/api/items/${vaItem.id}`),
+      testEnv,
+      "del-purge",
+      { blobStore: blobs },
+    );
+    expect(delRes?.status).toBe(200);
+
+    // Live download token and active release must both be gone immediately.
+    expect(await stub.claimDownloadToken(liveToken.token)).toEqual({ status: "not_found" });
+    expect(
+      await stub.claimVaultResult({ requestId: created.requestId, agentId: "agent-alpha" }),
+    ).toEqual({ status: "not_found" });
+  });
 });

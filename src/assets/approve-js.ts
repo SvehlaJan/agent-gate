@@ -23,6 +23,7 @@ export const APPROVE_JS = `(function () {
   var itemsContainer = document.getElementById("items-container");
   var loadOlderBtn = document.getElementById("load-older-btn");
   var stickyBar = document.getElementById("sticky-bar");
+  var hiddenSelectedBadge = document.getElementById("hidden-selected-badge");
   var approveBtn = document.getElementById("approve-btn");
   var denyBtn = document.getElementById("deny-btn");
   var doneSection = document.getElementById("done-section");
@@ -68,6 +69,8 @@ export const APPROVE_JS = `(function () {
     passInput.value = "";
     reviewSection.classList.add("hidden");
     stickyBar.classList.add("hidden");
+    hiddenSelectedBadge.textContent = "";
+    hiddenSelectedBadge.classList.add("hidden");
     unlockSection.classList.add("hidden");
   }
 
@@ -101,6 +104,7 @@ export const APPROVE_JS = `(function () {
       var s = item.summary;
       if ((s.subject || "").toLowerCase().indexOf(q) !== -1) return true;
       if ((s.forwarded_from || "").toLowerCase().indexOf(q) !== -1) return true;
+      if ((s.from || "").toLowerCase().indexOf(q) !== -1) return true;
       var atts = s.attachments || [];
       for (var i = 0; i < atts.length; i++) {
         if ((atts[i].filename || "").toLowerCase().indexOf(q) !== -1) return true;
@@ -111,18 +115,54 @@ export const APPROVE_JS = `(function () {
 
   function updateApproveButton() {
     var count = selectedIds.size;
+    var visibleIds = new Set(getFilteredItems().map(function (it) { return it.id; }));
+    var hiddenCount = 0;
+    selectedIds.forEach(function (id) {
+      if (!visibleIds.has(id)) hiddenCount++;
+    });
+    if (hiddenCount > 0) {
+      hiddenSelectedBadge.textContent =
+        "+" + hiddenCount + " hidden selected (will still be released if you approve)";
+      hiddenSelectedBadge.classList.remove("hidden");
+    } else {
+      hiddenSelectedBadge.textContent = "";
+      hiddenSelectedBadge.classList.add("hidden");
+    }
     approveBtn.textContent = "Approve (" + count + ")";
     approveBtn.disabled = submitting || count === 0;
     denyBtn.disabled = submitting;
   }
 
+  function renderPreviewHost(item, previewHost) {
+    clearChildren(previewHost);
+    var data = item.previewData;
+    var textNode = document.createElement("div");
+    textNode.textContent = data.text || "(No plain-text body; HTML-only email)";
+    previewHost.appendChild(textNode);
+
+    if (Array.isArray(data.attachments) && data.attachments.length > 0) {
+      var ul = document.createElement("ul");
+      ul.className = "att-list";
+      data.attachments.forEach(function (att) {
+        var li = document.createElement("li");
+        li.textContent = att.filename + " (" + att.content_type + ", " + formatBytes(att.size) + ")";
+        ul.appendChild(li);
+      });
+      previewHost.appendChild(ul);
+    }
+  }
+
   async function loadPreview(item, btn, previewHost) {
+    if (item.decryptError) return;
     if (!previewHost.classList.contains("hidden")) {
+      item.previewOpen = false;
       previewHost.classList.add("hidden");
       btn.textContent = "Preview";
       return;
     }
-    if (item.previewLoaded) {
+    if (item.previewData) {
+      item.previewOpen = true;
+      renderPreviewHost(item, previewHost);
       previewHost.classList.remove("hidden");
       btn.textContent = "Hide preview";
       return;
@@ -156,23 +196,12 @@ export const APPROVE_JS = `(function () {
       }
       var content = await cryptoApi.decryptVaultBody(keyRaw, item.id, data.body);
 
-      clearChildren(previewHost);
-      var textNode = document.createElement("div");
-      textNode.textContent = content.text || "(No plain-text body; HTML-only email)";
-      previewHost.appendChild(textNode);
-
-      if (Array.isArray(content.attachments) && content.attachments.length > 0) {
-        var ul = document.createElement("ul");
-        ul.className = "att-list";
-        content.attachments.forEach(function (att) {
-          var li = document.createElement("li");
-          li.textContent = att.filename + " (" + att.content_type + ", " + formatBytes(att.size) + ")";
-          ul.appendChild(li);
-        });
-        previewHost.appendChild(ul);
-      }
-
-      item.previewLoaded = true;
+      item.previewData = {
+        text: content.text || null,
+        attachments: Array.isArray(content.attachments) ? content.attachments : []
+      };
+      item.previewOpen = true;
+      renderPreviewHost(item, previewHost);
       previewHost.classList.remove("hidden");
       btn.textContent = "Hide preview";
     } catch (err) {
@@ -204,8 +233,10 @@ export const APPROVE_JS = `(function () {
 
       var cb = document.createElement("input");
       cb.type = "checkbox";
-      cb.checked = selectedIds.has(item.id);
+      cb.disabled = Boolean(item.decryptError);
+      cb.checked = !item.decryptError && selectedIds.has(item.id);
       cb.addEventListener("change", function () {
+        if (item.decryptError) return;
         if (cb.checked) selectedIds.add(item.id);
         else selectedIds.delete(item.id);
         updateApproveButton();
@@ -255,22 +286,31 @@ export const APPROVE_JS = `(function () {
       }
       main.appendChild(badges);
 
-      var previewBtn = document.createElement("button");
-      previewBtn.type = "button";
-      previewBtn.className = "small";
-      previewBtn.textContent = "Preview";
-
-      var previewHost = document.createElement("div");
-      previewHost.className = "preview-box hidden";
-      previewBtn.addEventListener("click", function () {
-        loadPreview(item, previewBtn, previewHost);
-      });
-
       head.appendChild(cb);
       head.appendChild(main);
-      head.appendChild(previewBtn);
       row.appendChild(head);
-      row.appendChild(previewHost);
+
+      if (!item.decryptError) {
+        var previewBtn = document.createElement("button");
+        previewBtn.type = "button";
+        previewBtn.className = "small";
+        previewBtn.textContent = item.previewOpen && item.previewData ? "Hide preview" : "Preview";
+
+        var previewHost = document.createElement("div");
+        if (item.previewOpen && item.previewData) {
+          previewHost.className = "preview-box";
+          renderPreviewHost(item, previewHost);
+        } else {
+          previewHost.className = "preview-box hidden";
+        }
+        previewBtn.addEventListener("click", function () {
+          loadPreview(item, previewBtn, previewHost);
+        });
+
+        head.appendChild(previewBtn);
+        row.appendChild(previewHost);
+      }
+
       itemsContainer.appendChild(row);
     });
 
@@ -330,19 +370,38 @@ export const APPROVE_JS = `(function () {
     for (var i = 0; i < data.items.length; i++) {
       var raw = data.items[i];
       if (existingIds.has(raw.id)) continue;
-      var keyRaw = itemKeys.get(raw.id);
-      if (!keyRaw) {
-        keyRaw = await cryptoApi.unwrapItemKey(privateKey, raw.wrappedKey);
-        itemKeys.set(raw.id, keyRaw);
+      try {
+        var keyRaw = itemKeys.get(raw.id);
+        if (!keyRaw) {
+          keyRaw = await cryptoApi.unwrapItemKey(privateKey, raw.wrappedKey);
+          itemKeys.set(raw.id, keyRaw);
+        }
+        var summary = await cryptoApi.decryptVaultSummary(keyRaw, raw.id, raw.summary);
+        loadedItems.push({
+          id: raw.id,
+          tags: raw.tags || [],
+          created_at: raw.created_at,
+          summary: summary,
+          previewData: null,
+          previewOpen: false
+        });
+      } catch (err) {
+        loadedItems.push({
+          id: raw.id,
+          tags: raw.tags || [],
+          created_at: raw.created_at,
+          decryptError: true,
+          summary: {
+            subject: "[Decryption failed — summary corrupted]",
+            from: "",
+            forwarded_from: null,
+            date: "",
+            attachments: []
+          },
+          previewData: null,
+          previewOpen: false
+        });
       }
-      var summary = await cryptoApi.decryptVaultSummary(keyRaw, raw.id, raw.summary);
-      loadedItems.push({
-        id: raw.id,
-        tags: raw.tags || [],
-        created_at: raw.created_at,
-        summary: summary,
-        previewLoaded: false
-      });
     }
 
     nextBefore = data.next_before || null;
@@ -489,7 +548,9 @@ export const APPROVE_JS = `(function () {
     fetchApprovePage(false);
   });
   selectAllBtn.addEventListener("click", function () {
-    getFilteredItems().forEach(function (it) { selectedIds.add(it.id); });
+    getFilteredItems().forEach(function (it) {
+      if (!it.decryptError) selectedIds.add(it.id);
+    });
     renderItems();
   });
   clearBtn.addEventListener("click", function () {

@@ -432,7 +432,7 @@ describe("MCP transport, auth, and protocol", () => {
     expect(vaultReq.payload.traceId).toMatch(/^[0-9a-f]{8}$/);
     expect(String(vaultReq.payload.error)).toMatch(/not configured/i);
 
-    const vaultRes = await callTool("vault_result", { request_id: "abc", wait_seconds: 0 });
+    const vaultRes = await callTool("vault_result", { request_id: "abc1234567890123456789", wait_seconds: 0 });
     expect(vaultRes.rpc.result?.isError).toBeUndefined();
     expect(vaultRes.payload).toEqual({ status: "not_found" });
 

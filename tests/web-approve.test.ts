@@ -160,6 +160,7 @@ describe("Web /approve UI, API guards, and full Phase 2 E2E flow", () => {
     expect(html).not.toContain("does-not-exist");
     expect(html).toContain('value="gate" readonly');
     expect(html).toContain('autocomplete="current-password"');
+    expect(html).toContain('id="hidden-selected-badge"');
 
     // Unauthenticated API calls -> 401
     expect(
@@ -230,6 +231,42 @@ describe("Web /approve UI, API guards, and full Phase 2 E2E flow", () => {
         )
       ).status,
     ).toBe(415);
+
+    // Invalid requestId format rejected with 404 without logging untrusted text.
+    const logged: string[] = [];
+    const logSpy = vi.spyOn(console, "log").mockImplementation((m: unknown) => {
+      logged.push(String(m));
+    });
+    const badReqIdRes = await worker.fetch(
+      new Request(`${PUBLIC_ORIGIN}/api/approve/bad%20id-sentinel`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: PUBLIC_ORIGIN,
+          Authorization: `Bearer ${validSess}`,
+        },
+        body: JSON.stringify({ decision: "deny" }),
+      }),
+      testEnv,
+      makeCtx(),
+    );
+    const shortReqIdRes = await worker.fetch(
+      new Request(`${PUBLIC_ORIGIN}/api/approve/short`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: PUBLIC_ORIGIN,
+          Authorization: `Bearer ${validSess}`,
+        },
+        body: JSON.stringify({ decision: "deny" }),
+      }),
+      testEnv,
+      makeCtx(),
+    );
+    logSpy.mockRestore();
+    expect(badReqIdRes.status).toBe(404);
+    expect(shortReqIdRes.status).toBe(404);
+    expect(logged.join("\n")).not.toContain("bad id-sentinel");
 
     // /api/items/:id/body rejects inbox items with 404.
     const inboxId = generateUuidV7();

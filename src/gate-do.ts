@@ -68,6 +68,7 @@ interface ReleaseEntry {
   agentId: string;
   items: ReleaseItemEntry[];
   mintedDownloadUrls: Map<string, DownloadableAttachment[]>;
+  overflowDownloadUrls: Map<string, DownloadableAttachment>;
   expiresAt: number;
   firstReadAt: number | null;
   cancelKeepalive: () => void;
@@ -1281,6 +1282,7 @@ export class GateDO extends DurableObject<Env> {
     const seenIds = new Set<string>();
     const releaseItems: ReleaseItemEntry[] = [];
     let totalTextBytes = 0;
+    let committed = false;
 
     try {
       for (const entry of submitted) {
@@ -1416,8 +1418,6 @@ export class GateDO extends DurableObject<Env> {
       // Re-check request status and Kill Switch synchronously after all awaits before committing.
       const checkNow = params.nowMs ?? Date.now();
       if (!this.isAgentsEnabledSync()) {
-        for (const it of releaseItems) it.itemKeyRaw.fill(0);
-        releaseItems.length = 0;
         return {
           ok: false,
           status: 403,
@@ -1436,8 +1436,6 @@ export class GateDO extends DurableObject<Env> {
         recheck[0].status !== "pending" ||
         recheck[0].expires_at <= checkNow
       ) {
-        for (const it of releaseItems) it.itemKeyRaw.fill(0);
-        releaseItems.length = 0;
         return {
           ok: false,
           status: 410,
@@ -1456,6 +1454,7 @@ export class GateDO extends DurableObject<Env> {
         agentId: reqRow.agent_id,
         items: releaseItems,
         mintedDownloadUrls: new Map(),
+        overflowDownloadUrls: new Map(),
         expiresAt,
         firstReadAt: null,
         cancelKeepalive,
@@ -1466,6 +1465,7 @@ export class GateDO extends DurableObject<Env> {
         expiresAt,
         params.requestId,
       );
+      committed = true;
 
       this.wakeWaiters(params.requestId);
       return {
@@ -1473,9 +1473,11 @@ export class GateDO extends DurableObject<Env> {
         decision: "approved",
         itemCount: releaseItems.length,
       };
-    } catch (err) {
-      for (const it of releaseItems) it.itemKeyRaw.fill(0);
-      throw err;
+    } finally {
+      if (!committed) {
+        for (const it of releaseItems) it.itemKeyRaw.fill(0);
+        releaseItems.length = 0;
+      }
     }
   }
 
@@ -1567,6 +1569,25 @@ export class GateDO extends DurableObject<Env> {
         params.requestId,
       );
 
+      // Pre-budget predictable > 512 KB inline overflows once on first read so grace retries never re-mint URLs.
+      let inlineBudgetRemaining: number = LIMITS.INLINE_ATTACHMENT_TOTAL_BYTES;
+      for (const item of release.items) {
+        const keptInline: InlineCandidateAttachment[] = [];
+        for (const cand of item.inline_candidates) {
+          if (
+            cand.size >= 0 &&
+            cand.size <= LIMITS.INLINE_ATTACHMENT_BYTES &&
+            cand.size <= inlineBudgetRemaining
+          ) {
+            keptInline.push(cand);
+            inlineBudgetRemaining -= cand.size;
+          } else {
+            item.pending_downloads.push(cand);
+          }
+        }
+        item.inline_candidates = keptInline;
+      }
+
       for (const item of release.items) {
         const urls: DownloadableAttachment[] = [];
         for (const att of item.pending_downloads) {
@@ -1642,6 +1663,70 @@ export class GateDO extends DurableObject<Env> {
     nowMs?: number;
   }): Promise<VaultClaimResult> {
     return this.claimReleaseSync(params);
+  }
+
+  /**
+   * Idempotently mints (or returns the cached) single-use download token for an
+   * overflow or fatal-UTF-8 vault attachment during an active release grace window.
+   */
+  async mintOrGetReleaseDownloadToken(params: {
+    requestId: string;
+    agentId: string;
+    itemId: string;
+    attIndex: number;
+    blobKey: string;
+    iv: string;
+    filename: string;
+    contentType: string;
+    size: number;
+  }): Promise<
+    | { ok: true; attachment: DownloadableAttachment }
+    | { ok: false; errorCode: "disabled" | "expired" }
+  > {
+    this.cleanup();
+    if (!this.isAgentsEnabledSync()) {
+      return { ok: false, errorCode: "disabled" };
+    }
+    const release = this.releases.get(params.requestId);
+    if (
+      !release ||
+      release.agentId !== params.agentId ||
+      release.expiresAt <= Date.now()
+    ) {
+      return { ok: false, errorCode: "expired" };
+    }
+    const cacheKey = `${params.itemId}:${params.attIndex}`;
+    const existing = release.overflowDownloadUrls.get(cacheKey);
+    if (existing) {
+      return { ok: true, attachment: existing };
+    }
+    const itemEntry = release.items.find((it) => it.id === params.itemId);
+    if (!itemEntry) {
+      return { ok: false, errorCode: "expired" };
+    }
+    const minted = this.mintDownloadTokenSync({
+      agentId: params.agentId,
+      collection: "vault",
+      blobKey: params.blobKey,
+      itemKey: itemEntry.itemKeyRaw,
+      iv: params.iv,
+      itemId: params.itemId,
+      attIndex: params.attIndex,
+      filename: params.filename,
+      contentType: params.contentType,
+      size: params.size,
+    });
+    const attachment: DownloadableAttachment = {
+      index: params.attIndex,
+      filename: params.filename,
+      content_type: params.contentType,
+      size: params.size,
+      download_url: minted.download_url,
+      expires_in_seconds: minted.expires_in_seconds,
+      single_use: true,
+    };
+    release.overflowDownloadUrls.set(cacheKey, attachment);
+    return { ok: true, attachment };
   }
 
   /**
@@ -1870,7 +1955,8 @@ export class GateDO extends DurableObject<Env> {
   }
 
   /**
-   * Atomically deletes item_bodies + items rows (called only AFTER BlobStore deletes succeed).
+   * Atomically deletes item_bodies + items rows (called only AFTER BlobStore deletes succeed),
+   * and immediately purges any live RAM download tokens or releases referencing this item.
    */
   async deleteItem(itemId: string): Promise<boolean> {
     this.cleanup();
@@ -1890,6 +1976,43 @@ export class GateDO extends DurableObject<Env> {
       this.ctx.storage.sql.exec("DELETE FROM items WHERE id = ?", itemId);
       deleted = true;
     });
+    if (deleted) {
+      for (const [token, entry] of this.downloadTokens) {
+        if (entry.itemId === itemId) {
+          this.downloadTokens.delete(token);
+          entry.itemKey?.fill(0);
+          entry.cancelKeepalive();
+        }
+      }
+      for (const [requestId, entry] of [...this.releases.entries()]) {
+        let removedAny = false;
+        const keptItems: ReleaseItemEntry[] = [];
+        for (const it of entry.items) {
+          if (it.id === itemId) {
+            it.itemKeyRaw.fill(0);
+            removedAny = true;
+          } else {
+            keptItems.push(it);
+          }
+        }
+        if (removedAny) {
+          entry.items = keptItems;
+          entry.mintedDownloadUrls.delete(itemId);
+          for (const key of [...entry.overflowDownloadUrls.keys()]) {
+            if (key.startsWith(`${itemId}:`)) {
+              entry.overflowDownloadUrls.delete(key);
+            }
+          }
+          if (entry.items.length === 0) {
+            this.disposeRelease(requestId, entry);
+            this.ctx.storage.sql.exec(
+              "DELETE FROM access_requests WHERE request_id = ?",
+              requestId,
+            );
+          }
+        }
+      }
+    }
     return deleted;
   }
 }

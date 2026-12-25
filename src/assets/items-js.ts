@@ -275,8 +275,9 @@ export const ITEMS_JS = `(function () {
           summary: raw.metadata
         });
       } else {
-        var keyRaw = await cryptoApi.unwrapItemKey(privateKey, raw.wrappedKey);
+        var keyRaw = null;
         try {
+          keyRaw = await cryptoApi.unwrapItemKey(privateKey, raw.wrappedKey);
           var summary = await cryptoApi.decryptVaultSummary(keyRaw, raw.id, raw.summary);
           loadedItems.push({
             id: raw.id,
@@ -285,8 +286,23 @@ export const ITEMS_JS = `(function () {
             created_at: raw.created_at,
             summary: summary
           });
+        } catch (err) {
+          loadedItems.push({
+            id: raw.id,
+            collection: "vault",
+            tags: raw.tags || [],
+            created_at: raw.created_at,
+            decryptError: true,
+            summary: {
+              subject: "[Decryption failed — summary corrupted]",
+              from: "",
+              forwarded_from: null,
+              date: "",
+              attachments: []
+            }
+          });
         } finally {
-          keyRaw.fill(0);
+          if (keyRaw) keyRaw.fill(0);
         }
       }
     }

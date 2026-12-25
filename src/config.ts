@@ -43,6 +43,7 @@ export const LIMITS = {
   ERROR_ALERT_THROTTLE_MS: 15 * 60 * 1000,
   MAX_HTTP_BODY_BYTES: 64 * 1024,
   MIN_SETUP_TOKEN_CHARS: 16,
+  MIN_SESSION_SECRET_CHARS: 32,
   PBKDF2_ITERATIONS: 600_000,
 } as const;
 
@@ -239,8 +240,13 @@ export function parseConfig(env: Env): AppConfig {
     throw new Error("Invalid INBOX_KEY: decoded key must be exactly 32 bytes");
   }
 
-  if (typeof env.SESSION_SECRET !== "string" || !env.SESSION_SECRET.trim()) {
-    throw new Error("Invalid SESSION_SECRET: missing value");
+  if (
+    typeof env.SESSION_SECRET !== "string" ||
+    env.SESSION_SECRET.trim().length < LIMITS.MIN_SESSION_SECRET_CHARS
+  ) {
+    throw new Error(
+      `Invalid SESSION_SECRET: must be at least ${LIMITS.MIN_SESSION_SECRET_CHARS} characters`,
+    );
   }
 
   return {

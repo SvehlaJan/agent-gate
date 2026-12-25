@@ -283,6 +283,22 @@ button.small {
   gap: 12px;
 }
 
+.sticky-bar-stack {
+  width: 100%;
+  max-width: 720px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.hidden-selected-banner {
+  margin-bottom: 0;
+  padding: 6px 10px;
+  font-size: 0.84rem;
+  font-weight: 600;
+  text-align: center;
+}
+
 .sticky-bar-inner {
   width: 100%;
   max-width: 720px;

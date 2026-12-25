@@ -28,7 +28,9 @@ export async function sendApprovalPing(
   fetchFn: typeof fetch = fetch,
 ): Promise<{ ok: true } | { ok: false; errorCode: string }> {
   const startedAt = Date.now();
-  if (!config.telegramBotToken || !config.telegramChatId) {
+  const botToken = config.telegramBotToken.trim();
+  const chatId = config.telegramChatId.trim();
+  if (!botToken || !chatId) {
     logEvent(config, {
       traceId: params.traceId,
       event: "notify.telegram",
@@ -52,19 +54,21 @@ export async function sendApprovalPing(
   let status: number | undefined;
   try {
     const res = await fetchFn(
-      `${config.telegramApiBase}/bot${config.telegramBotToken}/sendMessage`,
+      `${config.telegramApiBase}/bot${botToken}/sendMessage`,
       {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          chat_id: config.telegramChatId,
+          chat_id: chatId,
           text,
           link_preview_options: { is_disabled: true },
         }),
+        signal: AbortSignal.timeout(10_000),
       },
     );
     status = res.status;
     if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
       logEvent(config, {
         traceId: params.traceId,
         event: "notify.telegram",

@@ -198,6 +198,13 @@ describe("parseConfig", () => {
     expect(() => parseConfig(baseEnv({ SESSION_SECRET: "   " }))).toThrow(
       /SESSION_SECRET/i,
     );
+    expect(() =>
+      parseConfig(baseEnv({ SESSION_SECRET: "a".repeat(LIMITS.MIN_SESSION_SECRET_CHARS - 1) })),
+    ).toThrow(/SESSION_SECRET/i);
+    expect(
+      parseConfig(baseEnv({ SESSION_SECRET: "a".repeat(LIMITS.MIN_SESSION_SECRET_CHARS) }))
+        .sessionSecret,
+    ).toBe("a".repeat(LIMITS.MIN_SESSION_SECRET_CHARS));
   });
 });
 

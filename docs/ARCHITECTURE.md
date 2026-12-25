@@ -389,7 +389,7 @@ The Items page offers one flat, filterable list (collection, tag) with Delete pe
 - **Never logged:** bodies, subjects, addresses, `forwarded_from`, filenames, tags' values, reasons, tokens, download tokens, `SETUP_TOKEN`, passphrases, keys, Item Keys, session tokens, storage secrets, Telegram secrets, raw IPs, header values.
 - **Wrangler:** `[observability] enabled = true` with **`[observability.logs] invocation_logs = false`**, so Cloudflare doesn't record per-request metadata (client IP, URL) outside the allowlist.
 - **Troubleshooting boundary:** the Agent Host holds no Cloudflare credentials (not even read-only observability tokens). Because logs are strictly allowlisted with zero PII or secrets, production log lines can be copied safely from Cloudflare Logs (or `wrangler tail` on the Operator Machine) for debugging.
-- **Events:** `email.ingest`, `mcp.call`, `attachment.download`, `access.created`, `access.decision`, `access.released`, `access.expired`, `access.aborted_wait`, `auth.verify`, `setup.complete`, `items.delete`, `agents.toggle`, `notify.telegram`.
+- **Events:** `email.ingest`, `mcp.call`, `attachment.download`, `access.created`, `access.decision`, `access.released`, `access.expired`, `access.aborted_wait`, `auth.verify`, `setup.complete`, `items.delete`, `agents.toggle`, `notify.telegram`, `http.error`.
 
 ---
 
@@ -412,7 +412,7 @@ The Items page offers one flat, filterable list (collection, tag) with Delete pe
 | `ALLOWED_SENDERS` | Comma-separated From addresses permitted to forward |
 | `AGENT_TOKENS_JSON` | `{"agentId": "token", …}` (distinct token per agent & host) |
 | `INBOX_KEY` | 32-byte base64 AES key for inbox bodies & attachments |
-| `SESSION_SECRET` | HMAC key for session tokens, `Message-ID` dedup hashes and `ipTag` |
+| `SESSION_SECRET` | HMAC key for session tokens, `Message-ID` dedup hashes and `ipTag` (minimum 32 characters) |
 | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | Notifier |
 | `SETUP_TOKEN` | Temporary (`openssl rand -hex 24`); delete right after verifying `/setup` unlock |
 

@@ -96,9 +96,12 @@ const APPROVE_PAGE_BODY = `
   </section>
 </main>
 <div id="sticky-bar" class="sticky-bar hidden">
-  <div class="sticky-bar-inner">
-    <button id="deny-btn" type="button" class="danger">Deny</button>
-    <button id="approve-btn" type="button" class="primary" disabled>Approve (0)</button>
+  <div class="sticky-bar-stack">
+    <div id="hidden-selected-badge" class="banner banner-warn hidden-selected-banner hidden" role="status"></div>
+    <div class="sticky-bar-inner">
+      <button id="deny-btn" type="button" class="danger">Deny</button>
+      <button id="approve-btn" type="button" class="primary" disabled>Approve (0)</button>
+    </div>
   </div>
 </div>`;
 
@@ -148,6 +151,7 @@ const ITEMS_PAGE_BODY = `
 </main>`;
 
 const TAG_RE = /^[a-z0-9-]{1,32}$/;
+const REQUEST_ID_RE = /^[A-Za-z0-9_-]{16,64}$/;
 
 export interface WebDeps {
   blobStore?: BlobStore;
@@ -229,6 +233,17 @@ export async function handleWebRequest(
   try {
     config = parseConfig(env);
   } catch {
+    logEvent(
+      { logEnabled: env.LOG_ENABLED?.trim().toLowerCase() !== "false" },
+      {
+        traceId,
+        event: "http.error",
+        outcome: "reject",
+        errorCode: "internal_error",
+        status: 500,
+        durationMs: Date.now() - startedAt,
+      },
+    );
     return jsonErr("Internal server error", traceId, 500);
   }
 
@@ -553,6 +568,9 @@ export async function handleWebRequest(
       if (!session.ok) {
         return jsonErr("Unauthorized", traceId, 401);
       }
+      if (!REQUEST_ID_RE.test(requestId)) {
+        return jsonErr("Access request not found", traceId, 404);
+      }
       const all = url.searchParams.get("all") === "1" || url.searchParams.get("all") === "true";
       const before = url.searchParams.get("before") || undefined;
       const ctx = await doStub.getApproveContext({ requestId, all, before });
@@ -580,6 +598,9 @@ export async function handleWebRequest(
       const session = await verifyBearerSession(request, config);
       if (!session.ok) {
         return jsonErr("Unauthorized", traceId, 401);
+      }
+      if (!REQUEST_ID_RE.test(requestId)) {
+        return jsonErr("Access request not found", traceId, 404);
       }
       const bodyRes = await readJsonBodyLimited(request);
       if (!bodyRes.ok) {

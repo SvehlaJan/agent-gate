@@ -19,7 +19,8 @@ import {
 import { handleDownload } from "../src/download";
 import type { GateDO } from "../src/gate-do";
 import { handleMcp } from "../src/mcp";
-import type { Env, ItemContent, ItemMetadata } from "../src/types";
+import { sendApprovalPing } from "../src/telegram";
+import type { AppConfig, Env, ItemContent, ItemMetadata } from "../src/types";
 
 const typedEnv = env as Env;
 const encoder = new TextEncoder();
@@ -728,5 +729,205 @@ describe("Vault approval state machine, Telegram, long-poll & releases", () => {
     await stub.setAgentsEnabled(false);
     const waiterRes = await waiter;
     expect(waiterRes.status).toBe(403);
+  });
+
+  it("rejects invalid request_id without logging untrusted text", async () => {
+    const logged: string[] = [];
+    const spy = vi.spyOn(console, "log").mockImplementation((msg: unknown) => {
+      logged.push(String(msg));
+    });
+    const sentinel = "SUPER-SECRET-EXFIL-SENTINEL-12345";
+    const res = await callMcpTool("vault_result", {
+      request_id: `${sentinel} with spaces`,
+      wait_seconds: 0,
+    });
+    spy.mockRestore();
+    expect(res.isError).toBe(true);
+    expect(logged.join("\n")).not.toContain(sentinel);
+  });
+
+  it("does not re-mint overflow or fatal-UTF-8 vault attachment URLs across grace retries", async () => {
+    const { publicKeyJwk } = await setupVault();
+    // Five 120 KB text files (600 KB total > 512 KB inline budget) + one invalid UTF-8 .txt file.
+    const chunk = encoder.encode("A".repeat(120 * 1024));
+    const badUtf8 = new Uint8Array([0xff, 0xfe, 0x00, 0x80]);
+    const item = await seedVaultItem(publicKeyJwk, {
+      tags: ["tax"],
+      subject: "Many text attachments",
+      attachments: [
+        { filename: "a0.txt", contentType: "text/plain", data: chunk },
+        { filename: "a1.txt", contentType: "text/plain", data: chunk },
+        { filename: "a2.txt", contentType: "text/plain", data: chunk },
+        { filename: "a3.txt", contentType: "text/plain", data: chunk },
+        { filename: "a4.txt", contentType: "text/plain", data: chunk },
+        { filename: "bad-utf8.txt", contentType: "text/plain", data: badUtf8 },
+      ],
+    });
+    const stub = getGateStub();
+    const created = await stub.createAccessRequest({
+      agentId: "agent-alpha",
+      reason: "overflow test",
+      tags: ["tax"],
+      includeHtml: false,
+    });
+    if (!created.ok) throw new Error("expected ok");
+    await stub.submitDecision({
+      requestId: created.requestId,
+      decision: "approve",
+      items: [{ id: item.id, itemKey: item.itemKeyB64Url }],
+    });
+
+    const c1 = await callMcpTool("vault_result", {
+      request_id: created.requestId,
+      wait_seconds: 0,
+    });
+    expect(c1.payload.status).toBe("approved");
+    const it1 = c1.payload.items[0];
+    expect(it1.inline_attachments).toHaveLength(4);
+    expect(it1.downloadable_attachments).toHaveLength(2);
+    const urls1 = (
+      it1.downloadable_attachments as Array<{ filename: string; download_url: string }>
+    )
+      .sort((a, b) => a.filename.localeCompare(b.filename));
+
+    // Burn both URLs on first download.
+    for (const u of urls1) {
+      const tok = new URL(u.download_url).pathname.slice(3);
+      const dl = await handleDownload(new Request(u.download_url), tok, typedEnv, "burn1");
+      expect(dl.status).toBe(200);
+    }
+
+    // Retry within 30 s grace: exact same URLs returned, and both remain burned (404).
+    const c2 = await callMcpTool("vault_result", {
+      request_id: created.requestId,
+      wait_seconds: 0,
+    });
+    expect(c2.payload.status).toBe("approved");
+    const it2 = c2.payload.items[0];
+    const urls2 = (
+      it2.downloadable_attachments as Array<{ filename: string; download_url: string }>
+    )
+      .sort((a, b) => a.filename.localeCompare(b.filename));
+    expect(urls2).toEqual(urls1);
+    for (const u of urls2) {
+      const tok = new URL(u.download_url).pathname.slice(3);
+      const dl = await handleDownload(new Request(u.download_url), tok, typedEnv, "burn2");
+      expect(dl.status).toBe(404);
+    }
+  });
+
+  it("passes AbortSignal timeout and trims token/chatId in sendApprovalPing", async () => {
+    let seenUrl = "";
+    let seenChatId = "";
+    let seenSignal: AbortSignal | null | undefined;
+    const fetchSpy = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      seenUrl = String(input);
+      seenSignal = init?.signal;
+      seenChatId = String((JSON.parse(String(init?.body ?? "{}")) as { chat_id?: string }).chat_id);
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 2 } }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const fakeConfig: AppConfig = {
+      publicBaseUrl: "https://gate.example.com",
+      publicOrigin: "https://gate.example.com",
+      doLocationHint: "weur",
+      maxRawEmailBytes: LIMITS.DEFAULT_MAX_RAW_EMAIL_BYTES,
+      notifyOnErrors: false,
+      logEnabled: false,
+      telegramApiBase: "https://api.telegram.org",
+      allowedSenders: ["owner@example.com"],
+      agentTokens: new Map(),
+      inboxKeyBytes: new Uint8Array(32),
+      sessionSecret: "x".repeat(32),
+      telegramBotToken: "  123:abc  ",
+      telegramChatId: "  987654  ",
+    };
+
+    const res = await sendApprovalPing(
+      fakeConfig,
+      { traceId: "tr1", agentId: "agent-alpha", tags: ["tax"], requestId: "req123456789012345678" },
+      fetchSpy,
+    );
+    expect(res).toEqual({ ok: true });
+    expect(seenUrl).toBe("https://api.telegram.org/bot123:abc/sendMessage");
+    expect(seenChatId).toBe("987654");
+    expect(seenSignal).toBeDefined();
+    expect(seenSignal).not.toBeNull();
+  });
+
+  it("propagates non-abort GateDO failures in handleMcp instead of returning 499", async () => {
+    await setupVault();
+    const stub = getGateStub();
+    const created = await stub.createAccessRequest({
+      agentId: "agent-alpha",
+      reason: "5xx test",
+      tags: [],
+      includeHtml: false,
+    });
+    if (!created.ok) throw new Error("expected ok");
+
+    const failingStub = {
+      isAgentsEnabled: () => stub.isAgentsEnabled(),
+      fetch: vi.fn(async () => {
+        throw new Error("DO internal crash");
+      }),
+    };
+    const brokenEnv: Env = {
+      ...typedEnv,
+      GATE_DO: {
+        idFromName: (name: string) => typedEnv.GATE_DO.idFromName(name),
+        get: () => failingStub as unknown as DurableObjectStub<GateDO>,
+      } as unknown as DurableObjectNamespace<GateDO>,
+    };
+
+    const req = new Request("https://gate.example.com/mcp", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${ALPHA_TOKEN}`,
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: {
+          name: "vault_result",
+          arguments: { request_id: created.requestId, wait_seconds: 5 },
+        },
+      }),
+    });
+    await expect(handleMcp(req, brokenEnv, makeCtx(), "trace-5xx")).rejects.toThrow(
+      "DO internal crash",
+    );
+  });
+
+  it("zeroes earlier item keys when a later item fails validation in submitDecision", async () => {
+    const { publicKeyJwk } = await setupVault();
+    const item1 = await seedVaultItem(publicKeyJwk, { tags: ["tax"], subject: "Good" });
+    const item2 = await seedVaultItem(publicKeyJwk, { tags: ["tax"], subject: "Bad" });
+    const stub = getGateStub();
+    const created = await stub.createAccessRequest({
+      agentId: "agent-alpha",
+      reason: "partial fail",
+      tags: ["tax"],
+      includeHtml: false,
+    });
+    if (!created.ok) throw new Error("expected ok");
+
+    const res = await stub.submitDecision({
+      requestId: created.requestId,
+      decision: "approve",
+      items: [
+        { id: item1.id, itemKey: item1.itemKeyB64Url },
+        { id: item2.id, itemKey: item1.itemKeyB64Url }, // wrong key for item2
+      ],
+    });
+    expect(res.ok).toBe(false);
+    if (!res.ok) expect(res.errorCode).toBe("invalid_item_key");
+
+    const releaseExists = await runInDurableObject(stub, async (inst) => {
+      return (inst as unknown as { releases: Map<string, unknown> }).releases.has(created.requestId);
+    });
+    expect(releaseExists).toBe(false);
   });
 });

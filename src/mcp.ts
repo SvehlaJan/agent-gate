@@ -32,6 +32,7 @@ const SUPPORTED_PROTOCOL_VERSIONS = [
 const LATEST_PROTOCOL_VERSION = "2025-11-25";
 
 const TAG_RE = /^[a-z0-9-]{1,32}$/;
+const REQUEST_ID_RE = /^[A-Za-z0-9_-]{16,64}$/;
 const STRICT_ISO_RE =
   /^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?(Z|[+-]\d{2}:\d{2}))?$/;
 
@@ -332,6 +333,17 @@ const INBOX_READ_ALLOWED_KEYS: ReadonlySet<string> = new Set([
   "ids",
   "include_html",
 ]);
+const VAULT_REQUEST_ALLOWED_KEYS: ReadonlySet<string> = new Set([
+  "reason",
+  "tags",
+  "include_html",
+  "wait_seconds",
+]);
+const VAULT_RESULT_ALLOWED_KEYS: ReadonlySet<string> = new Set([
+  "request_id",
+  "include_html",
+  "wait_seconds",
+]);
 
 function checkAllowedKeys(
   args: Record<string, unknown>,
@@ -604,16 +616,8 @@ function parseVaultRequestArgs(
       wait_seconds: number;
     }
   | { ok: false; error: string; hint: string } {
-  const allowed = new Set(["reason", "tags", "include_html", "wait_seconds"]);
-  for (const key of Object.keys(args)) {
-    if (!allowed.has(key)) {
-      return {
-        ok: false,
-        error: `Unknown parameter '${key}' for vault_request.`,
-        hint: "Allowed parameters: reason, tags, include_html, wait_seconds.",
-      };
-    }
-  }
+  const keysCheck = checkAllowedKeys(args, VAULT_REQUEST_ALLOWED_KEYS);
+  if (!keysCheck.ok) return keysCheck;
 
   if (typeof args.reason !== "string") {
     return {
@@ -713,21 +717,21 @@ function parseVaultResultArgs(
       wait_seconds: number;
     }
   | { ok: false; error: string; hint: string } {
-  const allowed = new Set(["request_id", "include_html", "wait_seconds"]);
-  for (const key of Object.keys(args)) {
-    if (!allowed.has(key)) {
-      return {
-        ok: false,
-        error: `Unknown parameter '${key}' for vault_result.`,
-        hint: "Allowed parameters: request_id, include_html, wait_seconds.",
-      };
-    }
-  }
+  const keysCheck = checkAllowedKeys(args, VAULT_RESULT_ALLOWED_KEYS);
+  if (!keysCheck.ok) return keysCheck;
 
   if (typeof args.request_id !== "string" || !args.request_id.trim()) {
     return {
       ok: false,
       error: "Missing or invalid 'request_id': must be a non-empty string.",
+      hint: "Use the request_id returned by vault_request.",
+    };
+  }
+  const trimmedRequestId = args.request_id.trim();
+  if (!REQUEST_ID_RE.test(trimmedRequestId)) {
+    return {
+      ok: false,
+      error: "Invalid 'request_id': must match ^[A-Za-z0-9_-]{16,64}$.",
       hint: "Use the request_id returned by vault_request.",
     };
   }
@@ -763,7 +767,7 @@ function parseVaultResultArgs(
 
   return {
     ok: true,
-    request_id: args.request_id.trim(),
+    request_id: trimmedRequestId,
     include_html: includeHtml,
     wait_seconds: waitSeconds,
   };
@@ -772,6 +776,7 @@ function parseVaultResultArgs(
 async function materializeVaultItems(params: {
   blobStore: R2BlobStore;
   doStub: DurableObjectStub<GateDO>;
+  requestId: string;
   agentId: string;
   items: Array<{
     id: string;
@@ -880,37 +885,24 @@ async function materializeVaultItems(params: {
         }
 
         if (!inlined && !blobMissing && item.itemKeyB64Url) {
-          if (!rawKey) {
-            rawKey = fromBase64Url(item.itemKeyB64Url);
-          }
-          try {
-            const minted = await params.doStub.mintDownloadToken({
-              agentId: params.agentId,
-              collection: "vault",
-              blobKey: cand.blob_key,
-              itemKey: rawKey,
-              iv: cand.iv,
-              itemId: item.id,
-              attIndex: cand.index,
-              filename: cand.filename,
-              contentType: cand.content_type,
-              size: cand.size,
-            });
-            downloadableAttachments.push({
-              index: cand.index,
-              filename: cand.filename,
-              content_type: cand.content_type,
-              size: cand.size,
-              download_url: minted.download_url,
-              expires_in_seconds: minted.expires_in_seconds,
-              single_use: true,
-            });
-          } catch (err) {
-            if (isAgentsDisabledError(err)) {
+          const res = await params.doStub.mintOrGetReleaseDownloadToken({
+            requestId: params.requestId,
+            agentId: params.agentId,
+            itemId: item.id,
+            attIndex: cand.index,
+            blobKey: cand.blob_key,
+            iv: cand.iv,
+            filename: cand.filename,
+            contentType: cand.content_type,
+            size: cand.size,
+          });
+          if (!res.ok) {
+            if (res.errorCode === "disabled") {
               return { disabled: true };
             }
-            throw err;
+            continue;
           }
+          downloadableAttachments.push(res.attachment);
         }
       }
     } finally {
@@ -1656,7 +1648,13 @@ export async function handleMcp(
         body: JSON.stringify({ requestId, agentId, includeHtml, waitSeconds }),
         signal: request.signal,
       });
-    } catch {
+    } catch (err) {
+      const isAbort =
+        request.signal.aborted ||
+        (err instanceof Error && err.name === "AbortError");
+      if (!isAbort) {
+        throw err;
+      }
       const waitMs = Date.now() - waitStart;
       logEvent(config, {
         traceId,
@@ -1688,6 +1686,10 @@ export async function handleMcp(
         durationMs: Date.now() - startedAt,
       });
       return jsonResponse({ error: "Wait aborted", traceId }, 499);
+    }
+
+    if (!claimRes.ok) {
+      throw new Error(`GateDO wait failed with HTTP ${claimRes.status}`);
     }
 
     const claim = (await claimRes.json()) as VaultClaimResult;
@@ -1767,6 +1769,7 @@ export async function handleMcp(
     const materialized = await materializeVaultItems({
       blobStore,
       doStub,
+      requestId,
       agentId,
       items: claim.items,
     });

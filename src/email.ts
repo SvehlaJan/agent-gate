@@ -280,7 +280,7 @@ export async function handleEmail(
     headerResult = null;
     postAuth = true;
 
-    // Step 2: Route recipient (post-auth; reject vault generically in Phase 1).
+    // Step 2: Route recipient (post-auth).
     const route = routeRecipient(message.to);
     if (!route.ok) {
       await cancelActiveReader();
