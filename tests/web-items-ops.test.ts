@@ -149,6 +149,13 @@ class SpyBlobStore implements BlobStore {
     this.deleted.push(key);
     this.data.delete(key);
   }
+  async deleteMany(keys: string[]): Promise<void> {
+    if (this.failDelete) throw new Error("Simulated R2 delete error");
+    for (const key of keys) {
+      this.deleted.push(key);
+      this.data.delete(key);
+    }
+  }
 }
 
 async function seedInboxWithAttachment(blobs: SpyBlobStore, tags: string[], subject: string) {
@@ -257,6 +264,13 @@ describe("Phase 3: /items page, delete-blobs-first, Kill Switch, and throttled 5
     expect(html).not.toMatch(/<style[\s>]/i);
     expect(html).toContain('value="gate" readonly');
     expect(html).toContain('src="/assets/items.js"');
+    expect(html).toContain('id="collection-seg"');
+    expect(html).toContain('id="tag-chips"');
+    expect(html).toContain('id="inspector-pane"');
+    expect(html).toContain('id="mobile-back-btn"');
+    expect(html).toContain('id="bulk-bar"');
+    expect(html).toContain('id="edit-modal-scrim"');
+    expect(html).toContain('id="lock-btn"');
 
     // Unauthenticated -> 401
     expect((await worker.fetch(new Request(`${PUBLIC_ORIGIN}/api/items`), testEnv, makeCtx())).status).toBe(401);

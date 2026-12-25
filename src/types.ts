@@ -60,6 +60,7 @@ export interface AttachmentDescriptor extends AttachmentMetadata {
 export interface ItemMetadata {
   from: string;
   forwarded_from: string | null;
+  forwarded_date?: string | null;
   subject: string;
   date: string;
   attachments: AttachmentMetadata[];
@@ -76,6 +77,7 @@ export interface ItemHeaders {
 export interface ItemContent {
   headers: ItemHeaders;
   forwarded_from: string | null;
+  forwarded_date?: string | null;
   text: string | null;
   html: string | null;
   attachments: AttachmentDescriptor[];
@@ -207,6 +209,7 @@ export interface InboxReadDoItem {
   content: {
     headers: ItemHeaders;
     forwarded_from: string | null;
+    forwarded_date: string | null;
     text: string | null;
     html: string | null;
   };
@@ -286,6 +289,7 @@ export interface VaultReleaseDoItem {
   content: {
     headers: ItemHeaders;
     forwarded_from: string | null;
+    forwarded_date: string | null;
     text: string | null;
     html: string | null;
   };
@@ -326,10 +330,83 @@ export interface ItemsListResult {
   agentsEnabled: boolean;
   items: ItemsListEntry[];
   next_before: string | null;
+  tagsSummary: TagsListResult;
 }
 
 export interface ItemDeleteInfo {
   id: string;
   collection: Collection;
   attachmentCount: number;
+}
+
+export interface ItemsDeleteInfoResult {
+  found: ItemDeleteInfo[];
+  missingIds: string[];
+}
+
+export interface InboxBodyPreview {
+  id: string;
+  collection: "inbox";
+  headers: ItemHeaders;
+  forwarded_from: string | null;
+  forwarded_date: string | null;
+  text: string | null;
+  text_source: "plain" | "html_stripped";
+  has_html: boolean;
+  attachments: AttachmentMetadata[];
+}
+
+export interface UpdateItemInput {
+  id: string;
+  tags?: string[];
+  hasForwardedDate?: boolean;
+  forwardedDate?: string | null;
+  summary?: SealedPayload;
+}
+
+export type UpdateItemResult =
+  | {
+      ok: true;
+      id: string;
+      collection: "inbox";
+      tags: string[];
+      metadata: ItemMetadata;
+      tagsSummary: TagsListResult;
+    }
+  | {
+      ok: true;
+      id: string;
+      collection: "vault";
+      tags: string[];
+      wrappedKey: string;
+      summary: SealedPayload;
+      tagsSummary: TagsListResult;
+    }
+  | {
+      ok: false;
+      status: number;
+      errorCode: string;
+      message: string;
+    };
+
+export interface BulkTagsInput {
+  ids: string[];
+  add: string[];
+  remove: string[];
+}
+
+export interface BulkTagsResult {
+  updatedIds: string[];
+  unchangedIds: string[];
+  skippedMaxTagsIds: string[];
+  missingIds: string[];
+  tagsSummary: TagsListResult;
+}
+
+export interface BulkDeleteResult {
+  deletedIds: string[];
+  failedIds: string[];
+  missingIds: string[];
+  deferredIds: string[];
+  tagsSummary: TagsListResult;
 }

@@ -16,6 +16,7 @@ import {
 } from "./crypto";
 import type { GateDO } from "./gate-do";
 import {
+  extractForwardedDate,
   extractForwardedFrom,
   sanitizeAttachmentFilename,
   shouldKeepAttachment,
@@ -455,6 +456,7 @@ export async function handleEmail(
       ? new Date(parsedDateMs).toISOString()
       : new Date(createdAt).toISOString();
     const forwardedFrom = extractForwardedFrom(email.text, email.html);
+    const forwardedDate = extractForwardedDate(email.text, email.html, createdAt);
 
     const descriptors: AttachmentDescriptor[] = kept.map((att) => ({
       index: att.index,
@@ -474,6 +476,7 @@ export async function handleEmail(
         message_id: verified.messageId,
       },
       forwarded_from: forwardedFrom,
+      forwarded_date: forwardedDate,
       text: email.text ?? null,
       html: email.html ?? null,
       attachments: descriptors,
@@ -506,6 +509,7 @@ export async function handleEmail(
     const metadata: ItemMetadata = {
       from: verified.from,
       forwarded_from: forwardedFrom,
+      forwarded_date: forwardedDate,
       subject: rawSubject,
       date: dateStr,
       attachments: kept.map((att) => ({

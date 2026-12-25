@@ -104,6 +104,12 @@ class MemoryBlobStore implements BlobStore {
     }
     this.store.delete(key);
   }
+
+  async deleteMany(keys: string[]): Promise<void> {
+    for (const key of keys) {
+      await this.delete(key);
+    }
+  }
 }
 
 function makeAuthHeaders(opts: {
@@ -1216,6 +1222,7 @@ describe("handleEmail (Task 6)", () => {
         return null;
       },
       async delete() {},
+      async deleteMany() {},
     };
 
     const rawBytes = buildMultipartEmail({

@@ -115,7 +115,7 @@ describe("Web assets, /setup, and /api/auth/*", () => {
       expect(res.headers.get("Content-Type")).toContain(ct);
       const text = await res.text();
       if (path.endsWith(".js")) {
-        expect(text).not.toMatch(/innerHTML|outerHTML|insertAdjacentHTML/);
+        expect(text).not.toMatch(/innerHTML|outerHTML|insertAdjacentHTML|DOMParser/);
         expect(text).not.toMatch(/localStorage|sessionStorage|document\.cookie/);
       }
     }

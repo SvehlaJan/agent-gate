@@ -5,17 +5,21 @@ import {
   importAesKey,
   openInboxBody,
   openVaultBody,
+  openVaultSummary,
   toBase64Url,
 } from "./crypto";
-import { isInlineTextAttachment } from "./ingest/forward";
+import { isInlineTextAttachment, stripHtmlToText } from "./ingest/forward";
 import type {
   AppConfig,
   ApproveContextResult,
   ApproveItemSummary,
+  BulkTagsInput,
+  BulkTagsResult,
   Collection,
   DownloadableAttachment,
   DownloadTokenMeta,
   Env,
+  InboxBodyPreview,
   InboxListItem,
   InboxListParams,
   InboxListResult,
@@ -24,6 +28,7 @@ import type {
   InlineCandidateAttachment,
   ItemContent,
   ItemDeleteInfo,
+  ItemsDeleteInfoResult,
   ItemHeaders,
   ItemMetadata,
   ItemsListEntry,
@@ -37,6 +42,8 @@ import type {
   SubmitDecisionInput,
   SubmitDecisionResult,
   TagsListResult,
+  UpdateItemInput,
+  UpdateItemResult,
   VaultBodyPreview,
   VaultClaimResult,
   VaultReleaseDoItem,
@@ -57,6 +64,7 @@ interface ReleaseItemEntry {
   tags: string[];
   headers: ItemHeaders;
   forwarded_from: string | null;
+  forwarded_date: string | null;
   text: string | null;
   html: string | null;
   inline_candidates: InlineCandidateAttachment[];
@@ -111,6 +119,7 @@ interface InboxReadRow extends Record<string, SqlStorageValue> {
   id: string;
   created_at: number;
   tags_json: string;
+  metadata_json: string | null;
   body_json: string;
 }
 
@@ -492,8 +501,7 @@ export class GateDO extends DurableObject<Env> {
     }
   }
 
-  async tagsList(): Promise<TagsListResult> {
-    this.cleanup();
+  private computeTagsListSync(): TagsListResult {
     const cursor = this.ctx.storage.sql.exec<{
       collection: string;
       tags_json: string;
@@ -531,6 +539,11 @@ export class GateDO extends DurableObject<Env> {
     };
   }
 
+  async tagsList(): Promise<TagsListResult> {
+    this.cleanup();
+    return this.computeTagsListSync();
+  }
+
   async inboxList(params: InboxListParams = {}): Promise<InboxListResult> {
     this.cleanup();
 
@@ -553,14 +566,6 @@ export class GateDO extends DurableObject<Env> {
     if (params.after !== undefined) {
       conditions.push("id > ?");
       bindings.push(params.after);
-    }
-    if (params.since !== undefined) {
-      conditions.push("created_at >= ?");
-      bindings.push(params.since);
-    }
-    if (params.until !== undefined) {
-      conditions.push("created_at <= ?");
-      bindings.push(params.until);
     }
     if (params.has_attachments === true) {
       conditions.push("attachment_count > 0");
@@ -591,6 +596,18 @@ export class GateDO extends DurableObject<Env> {
       }
 
       const metadata = JSON.parse(row.metadata_json) as ItemMetadata;
+      // Filter since/until on effective original date (forwarded_date ?? created_at).
+      if (params.since !== undefined || params.until !== undefined) {
+        const parsedFwd = metadata.forwarded_date
+          ? Date.parse(metadata.forwarded_date)
+          : Number.NaN;
+        const effectiveMs = Number.isFinite(parsedFwd)
+          ? parsedFwd
+          : row.created_at;
+        if (params.since !== undefined && effectiveMs < params.since) continue;
+        if (params.until !== undefined && effectiveMs > params.until) continue;
+      }
+
       if (fromNeedle !== null) {
         const matchForwarded =
           metadata.forwarded_from?.toLowerCase().includes(fromNeedle) ?? false;
@@ -672,7 +689,7 @@ export class GateDO extends DurableObject<Env> {
     for (const id of uniqueIds) {
       const rows = this.ctx.storage.sql
         .exec<InboxReadRow>(
-          `SELECT i.id, i.created_at, i.tags_json, b.body_json
+          `SELECT i.id, i.created_at, i.tags_json, i.metadata_json, b.body_json
            FROM items i
            JOIN item_bodies b ON b.item_id = i.id
            WHERE i.id = ? AND i.collection = 'inbox'
@@ -687,9 +704,16 @@ export class GateDO extends DurableObject<Env> {
       }
 
       const row = rows[0];
+      const metadata = row.metadata_json
+        ? (JSON.parse(row.metadata_json) as ItemMetadata)
+        : null;
       const envelope = JSON.parse(row.body_json) as SealedBodyEnvelope;
       const contentJson = await openInboxBody(inboxKey, row.id, envelope);
       const content = JSON.parse(contentJson) as ItemContent;
+      const effectiveForwardedDate =
+        metadata && "forwarded_date" in metadata
+          ? (metadata.forwarded_date ?? null)
+          : (content.forwarded_date ?? null);
 
       const rawText = content.text;
       const rawHtml = content.html;
@@ -740,6 +764,7 @@ export class GateDO extends DurableObject<Env> {
           content: {
             headers: content.headers,
             forwarded_from: content.forwarded_from,
+            forwarded_date: effectiveForwardedDate,
             text: rawText,
             html: deliveredHtml,
           },
@@ -1352,11 +1377,26 @@ export class GateDO extends DurableObject<Env> {
 
         const row = itemRows[0];
         let content: ItemContent;
+        let effectiveForwardedDate: string | null = null;
         try {
           const aesKey = await importAesKey(itemKeyRaw, ["decrypt"]);
           const bodyEnv = JSON.parse(row.body_json) as SealedBodyEnvelope;
           const contentJson = await openVaultBody(aesKey, row.id, bodyEnv);
           content = JSON.parse(contentJson) as ItemContent;
+          effectiveForwardedDate = content.forwarded_date ?? null;
+          // Overlay edited forwarded_date from summary_json without rewriting item_bodies.
+          if (row.summary_json !== null) {
+            try {
+              const sumEnv = JSON.parse(row.summary_json) as SealedSummaryEnvelope;
+              const sumJson = await openVaultSummary(aesKey, row.id, sumEnv);
+              const sumObj = JSON.parse(sumJson) as ItemMetadata;
+              if (sumObj && "forwarded_date" in sumObj) {
+                effectiveForwardedDate = sumObj.forwarded_date ?? null;
+              }
+            } catch {
+              // Keep body forwarded_date if summary_json is corrupted or unreadable.
+            }
+          }
         } catch {
           itemKeyRaw.fill(0);
           return {
@@ -1407,6 +1447,7 @@ export class GateDO extends DurableObject<Env> {
           tags: JSON.parse(row.tags_json) as string[],
           headers: content.headers,
           forwarded_from: content.forwarded_from,
+          forwarded_date: effectiveForwardedDate,
           text: content.text,
           html: content.html,
           inline_candidates: inlineCandidates,
@@ -1639,6 +1680,7 @@ export class GateDO extends DurableObject<Env> {
         content: {
           headers: item.headers,
           forwarded_from: item.forwarded_from,
+          forwarded_date: item.forwarded_date,
           text: item.text,
           html: deliveredHtml,
         },
@@ -1931,7 +1973,309 @@ export class GateDO extends DurableObject<Env> {
       agentsEnabled: this.isAgentsEnabledSync(),
       items,
       next_before: hasMore ? items[items.length - 1].id : null,
+      tagsSummary: this.computeTagsListSync(),
     };
+  }
+
+  /**
+   * Inbox-only body preview (returns null for vault or missing IDs).
+   * Overlays metadata_json.forwarded_date and provides a 64 KB linear
+   * tag-stripped fallback when plain text is empty or a short stub.
+   */
+  async getInboxItemBody(itemId: string): Promise<InboxBodyPreview | null> {
+    this.cleanup();
+    const rows = this.ctx.storage.sql
+      .exec<{ id: string; metadata_json: string | null; body_json: string }>(
+        `SELECT i.id, i.metadata_json, b.body_json
+         FROM items i
+         JOIN item_bodies b ON b.item_id = i.id
+         WHERE i.id = ? AND i.collection = 'inbox'
+         LIMIT 1`,
+        itemId,
+      )
+      .toArray();
+    if (rows.length === 0) return null;
+
+    const row = rows[0];
+    const metadata = row.metadata_json
+      ? (JSON.parse(row.metadata_json) as ItemMetadata)
+      : null;
+    const inboxKey = await this.getInboxKey();
+    const envelope = JSON.parse(row.body_json) as SealedBodyEnvelope;
+    const contentJson = await openInboxBody(inboxKey, row.id, envelope);
+    const content = JSON.parse(contentJson) as ItemContent;
+
+    const effectiveForwardedDate =
+      metadata && "forwarded_date" in metadata
+        ? (metadata.forwarded_date ?? null)
+        : (content.forwarded_date ?? null);
+
+    const rawText = content.text ?? null;
+    const rawHtml = content.html ?? null;
+    const hasNonEmptyHtml = rawHtml !== null && rawHtml.trim().length > 0;
+    const plainTrimmedLen = rawText !== null ? rawText.trim().length : 0;
+
+    let previewText: string | null = rawText;
+    let textSource: "plain" | "html_stripped" = "plain";
+    if (plainTrimmedLen < HTML_STUB_MIN_TRIMMED_CHARS && hasNonEmptyHtml) {
+      previewText = stripHtmlToText(rawHtml!, LIMITS.HTML_PREVIEW_MAX_CHARS);
+      textSource = "html_stripped";
+    }
+
+    return {
+      id: row.id,
+      collection: "inbox",
+      headers: content.headers,
+      forwarded_from: content.forwarded_from,
+      forwarded_date: effectiveForwardedDate,
+      text: previewText,
+      text_source: textSource,
+      has_html: hasNonEmptyHtml,
+      attachments: content.attachments.map(({ index, filename, content_type, size }) => ({
+        index,
+        filename,
+        content_type,
+        size,
+      })),
+    };
+  }
+
+  /**
+   * Updates tags and/or original date override without modifying item_bodies.
+   */
+  async updateItem(input: UpdateItemInput): Promise<UpdateItemResult> {
+    this.cleanup();
+    const rows = this.ctx.storage.sql
+      .exec<{
+        id: string;
+        collection: string;
+        tags_json: string;
+        metadata_json: string | null;
+        summary_json: string | null;
+      }>(
+        "SELECT id, collection, tags_json, metadata_json, summary_json FROM items WHERE id = ? LIMIT 1",
+        input.id,
+      )
+      .toArray();
+    if (rows.length === 0) {
+      return {
+        ok: false,
+        status: 404,
+        errorCode: "not_found",
+        message: "Item not found",
+      };
+    }
+
+    const row = rows[0];
+    const nextTags =
+      input.tags !== undefined
+        ? input.tags
+        : (JSON.parse(row.tags_json) as string[]);
+
+    if (row.collection === "inbox") {
+      if (input.summary !== undefined) {
+        return {
+          ok: false,
+          status: 400,
+          errorCode: "invalid_field",
+          message: "summary cannot be updated on inbox items",
+        };
+      }
+      if (row.metadata_json === null) {
+        return {
+          ok: false,
+          status: 500,
+          errorCode: "corrupt_metadata",
+          message: "Inbox item metadata is missing",
+        };
+      }
+      const metadata = JSON.parse(row.metadata_json) as ItemMetadata;
+      if (input.hasForwardedDate) {
+        metadata.forwarded_date = input.forwardedDate ?? null;
+      }
+      this.ctx.storage.sql.exec(
+        "UPDATE items SET tags_json = ?, metadata_json = ? WHERE id = ?",
+        JSON.stringify(nextTags),
+        JSON.stringify(metadata),
+        row.id,
+      );
+      return {
+        ok: true,
+        id: row.id,
+        collection: "inbox",
+        tags: nextTags,
+        metadata,
+        tagsSummary: this.computeTagsListSync(),
+      };
+    }
+
+    if (row.collection === "vault") {
+      if (input.hasForwardedDate) {
+        return {
+          ok: false,
+          status: 400,
+          errorCode: "plaintext_date_forbidden",
+          message: "Plaintext forwarded_date cannot be set on vault items; re-seal summary client-side",
+        };
+      }
+      if (row.summary_json === null) {
+        return {
+          ok: false,
+          status: 500,
+          errorCode: "corrupt_summary",
+          message: "Vault item summary envelope is missing",
+        };
+      }
+      const existingEnv = JSON.parse(row.summary_json) as SealedSummaryEnvelope;
+      let nextSummary = existingEnv.summary;
+
+      if (input.summary !== undefined) {
+        if (input.summary.iv === existingEnv.summary.iv) {
+          return {
+            ok: false,
+            status: 400,
+            errorCode: "iv_reused",
+            message: "Re-sealed summary must use a fresh 12-byte IV",
+          };
+        }
+        const newEnv: SealedSummaryEnvelope = {
+          v: 1,
+          alg: "RSA-OAEP-256+A256GCM",
+          wrappedKey: existingEnv.wrappedKey,
+          summary: {
+            iv: input.summary.iv,
+            ct: input.summary.ct,
+          },
+        };
+        nextSummary = newEnv.summary;
+        this.ctx.storage.sql.exec(
+          "UPDATE items SET tags_json = ?, summary_json = ? WHERE id = ?",
+          JSON.stringify(nextTags),
+          JSON.stringify(newEnv),
+          row.id,
+        );
+      } else {
+        this.ctx.storage.sql.exec(
+          "UPDATE items SET tags_json = ? WHERE id = ?",
+          JSON.stringify(nextTags),
+          row.id,
+        );
+      }
+
+      return {
+        ok: true,
+        id: row.id,
+        collection: "vault",
+        tags: nextTags,
+        wrappedKey: existingEnv.wrappedKey,
+        summary: nextSummary,
+        tagsSummary: this.computeTagsListSync(),
+      };
+    }
+
+    return {
+      ok: false,
+      status: 404,
+      errorCode: "not_found",
+      message: "Item not found",
+    };
+  }
+
+  /**
+   * Atomically adds/removes tags across up to 100 items in one SQLite transaction.
+   */
+  async bulkUpdateTags(input: BulkTagsInput): Promise<BulkTagsResult> {
+    this.cleanup();
+    const updatedIds: string[] = [];
+    const unchangedIds: string[] = [];
+    const skippedMaxTagsIds: string[] = [];
+    const missingIds: string[] = [];
+    const removeSet = new Set(input.remove);
+
+    this.ctx.storage.transactionSync(() => {
+      for (const id of input.ids) {
+        const rows = this.ctx.storage.sql
+          .exec<{ id: string; tags_json: string }>(
+            "SELECT id, tags_json FROM items WHERE id = ? LIMIT 1",
+            id,
+          )
+          .toArray();
+        if (rows.length === 0) {
+          missingIds.push(id);
+          continue;
+        }
+        const currentTags = JSON.parse(rows[0].tags_json) as string[];
+        const nextTags: string[] = [];
+        const seen = new Set<string>();
+        for (const t of currentTags) {
+          if (removeSet.has(t) || seen.has(t)) continue;
+          seen.add(t);
+          nextTags.push(t);
+        }
+        for (const t of input.add) {
+          if (seen.has(t)) continue;
+          seen.add(t);
+          nextTags.push(t);
+        }
+        if (nextTags.length > LIMITS.MAX_TAGS) {
+          skippedMaxTagsIds.push(id);
+          continue;
+        }
+        const same =
+          nextTags.length === currentTags.length &&
+          nextTags.every((t, idx) => t === currentTags[idx]);
+        if (same) {
+          unchangedIds.push(id);
+          continue;
+        }
+        this.ctx.storage.sql.exec(
+          "UPDATE items SET tags_json = ? WHERE id = ?",
+          JSON.stringify(nextTags),
+          id,
+        );
+        updatedIds.push(id);
+      }
+    });
+
+    return {
+      updatedIds,
+      unchangedIds,
+      skippedMaxTagsIds,
+      missingIds,
+      tagsSummary: this.computeTagsListSync(),
+    };
+  }
+
+  /**
+   * Batched delete metadata lookup (1 DO RPC for bulk-delete).
+   */
+  async getItemsDeleteInfo(ids: string[]): Promise<ItemsDeleteInfoResult> {
+    this.cleanup();
+    const found: ItemDeleteInfo[] = [];
+    const missingIds: string[] = [];
+    for (const id of ids) {
+      const rows = this.ctx.storage.sql
+        .exec<{ id: string; collection: string; attachment_count: number }>(
+          "SELECT id, collection, attachment_count FROM items WHERE id = ? LIMIT 1",
+          id,
+        )
+        .toArray();
+      if (rows.length === 0) {
+        missingIds.push(id);
+        continue;
+      }
+      const row = rows[0];
+      if (row.collection !== "inbox" && row.collection !== "vault") {
+        missingIds.push(id);
+        continue;
+      }
+      found.push({
+        id: row.id,
+        collection: row.collection,
+        attachmentCount: row.attachment_count,
+      });
+    }
+    return { found, missingIds };
   }
 
   async getItemDeleteInfo(itemId: string): Promise<ItemDeleteInfo | null> {

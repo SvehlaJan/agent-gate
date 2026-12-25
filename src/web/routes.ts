@@ -12,10 +12,11 @@ import {
   signSessionToken,
   validateSetupPayload,
 } from "../crypto";
+import { parseStrictIso8601 } from "../date";
 import type { GateDO } from "../gate-do";
 import { computeIpTag, logEvent } from "../log";
 import { sendThrottledErrorAlert } from "../telegram";
-import type { AppConfig, Collection, Env } from "../types";
+import type { AppConfig, Collection, Env, SealedPayload } from "../types";
 import {
   assetResponse,
   checkMutatingOriginAndContentType,
@@ -28,130 +29,317 @@ import {
 } from "./http";
 
 const SETUP_PAGE_BODY = `
-<main class="wrap">
-  <h1>agent-gate Vault Setup</h1>
-  <div id="setup-status" class="banner hidden" role="status"></div>
-  <section id="setup-token-card" class="card">
-    <label for="setup-token">Setup Token (temporary)</label>
-    <input id="setup-token" type="password" autocomplete="off" data-1p-ignore placeholder="Paste SETUP_TOKEN">
-    <p class="muted">Enter this outside your password manager entry. It will not be saved as your vault passphrase.</p>
-  </section>
-  <form id="setup-form" class="card">
-    <label for="username">Username</label>
-    <input id="username" name="username" type="text" value="gate" readonly autocomplete="username">
-    <label for="passphrase">Vault Passphrase</label>
-    <input id="passphrase" name="password" type="password" autocomplete="new-password" required placeholder="Generate with your password manager">
-    <button id="setup-submit" type="submit" class="primary">Generate &amp; Save Vault Key</button>
-  </form>
+<main class="rc-page">
+  <div class="rc-auth-center">
+    <div class="rc-auth-card">
+      <div class="rc-auth-head">
+        <div class="rc-brand"><span class="rc-glyph">◈</span>agent-gate <span class="rc-mono muted">/ setup</span></div>
+      </div>
+      <div class="rc-auth-body">
+        <div id="setup-status" class="banner hidden" role="status"></div>
+        <section id="setup-token-card">
+          <label for="setup-token">Setup Token (temporary)</label>
+          <input id="setup-token" class="rc-input-field" type="password" autocomplete="off" data-1p-ignore placeholder="Paste SETUP_TOKEN">
+          <p class="muted">Enter this outside your password manager entry. It will not be saved as your vault passphrase.</p>
+        </section>
+        <form id="setup-form">
+          <label for="username">Username</label>
+          <input id="username" class="rc-input-field" name="username" type="text" value="gate" readonly autocomplete="username">
+          <label for="passphrase">Vault Passphrase</label>
+          <input id="passphrase" class="rc-input-field" name="password" type="password" autocomplete="new-password" required placeholder="Generate with your password manager">
+          <button id="setup-submit" type="submit" class="primary rc-btn-lg">Generate &amp; Save Vault Key</button>
+        </form>
+      </div>
+    </div>
+  </div>
 </main>`;
 
 const APPROVE_PAGE_BODY = `
-<main class="wrap">
-  <h1>Vault Access Request</h1>
-  <section id="unlock-section" class="card">
-    <div id="unlock-status" class="banner hidden" role="status"></div>
-    <form id="unlock-form">
-      <label for="username">Username</label>
-      <input id="username" name="username" type="text" value="gate" readonly autocomplete="username">
-      <label for="passphrase">Vault Passphrase</label>
-      <input id="passphrase" name="password" type="password" autocomplete="current-password" required placeholder="Unlock with your password manager">
-      <button id="unlock-submit" type="submit" class="primary">Unlock Vault</button>
-    </form>
+<main class="rc-page rc-approve-pad">
+  <section id="unlock-section" class="rc-auth-center">
+    <div class="rc-auth-card">
+      <div class="rc-auth-head">
+        <div class="rc-brand"><span class="rc-glyph">◈</span>agent-gate <span class="rc-mono muted">/ approve</span></div>
+      </div>
+      <div class="rc-auth-body">
+        <div id="unlock-status" class="banner hidden" role="status"></div>
+        <form id="unlock-form">
+          <label for="username">Username</label>
+          <input id="username" class="rc-input-field" name="username" type="text" value="gate" readonly autocomplete="username">
+          <label for="passphrase">Vault Passphrase</label>
+          <input id="passphrase" class="rc-input-field" name="password" type="password" autocomplete="current-password" required placeholder="Unlock with your password manager">
+          <button id="unlock-submit" type="submit" class="primary rc-btn-lg">Unlock Vault</button>
+        </form>
+      </div>
+    </div>
   </section>
 
-  <section id="review-section" class="hidden">
-    <div class="card">
-      <div id="req-heading" class="item-subject"></div>
-      <div id="req-tags" class="item-meta"></div>
+  <section id="review-section" class="rc-window rc-window-narrow hidden">
+    <div class="rc-approve-head">
+      <div class="rc-brand"><span class="rc-glyph">◈</span>Vault Access Request <span id="req-heading" class="rc-tag rc-mono"></span></div>
+      <div id="req-tags" class="rc-mono muted"></div>
+    </div>
+    <div class="rc-approve-body">
       <div class="banner banner-warn">
         <strong>Untrusted agent-provided reason:</strong>
         <div id="req-reason" class="reason-box"></div>
         <div>Approved items are disclosed to the agent, its LLM provider, and its local transcripts.</div>
       </div>
-    </div>
 
-    <div id="review-status" class="banner hidden" role="status"></div>
+      <div id="review-status" class="banner hidden" role="status"></div>
 
-    <div class="card">
-      <label for="search-input">Filter loaded items</label>
-      <input id="search-input" type="search" placeholder="Search subject, sender, or filename">
       <div class="controls">
+        <input id="search-input" class="rc-input-field" type="search" placeholder="Filter loaded items (subject, sender, filename)">
         <label class="toggle-label">
           <input id="show-all-toggle" type="checkbox">
           Show all vault items
         </label>
-        <button id="select-all-btn" type="button" class="small">Select All</button>
-        <button id="clear-btn" type="button" class="small">Clear</button>
+        <button id="select-all-btn" type="button">Select All</button>
+        <button id="clear-btn" type="button">Clear</button>
       </div>
-    </div>
 
-    <div id="items-container"></div>
-    <div class="controls">
-      <button id="load-older-btn" type="button" class="hidden">Load older</button>
+      <div id="items-container"></div>
+      <div class="controls">
+        <button id="load-older-btn" type="button" class="hidden">Load older</button>
+      </div>
     </div>
   </section>
 
-  <section id="done-section" class="card hidden">
-    <div id="done-status" class="banner" role="status"></div>
+  <section id="done-section" class="rc-auth-center hidden">
+    <div class="rc-auth-card">
+      <div class="rc-auth-body">
+        <div id="done-status" class="banner" role="status"></div>
+      </div>
+    </div>
   </section>
 </main>
 <div id="sticky-bar" class="sticky-bar hidden">
   <div class="sticky-bar-stack">
     <div id="hidden-selected-badge" class="banner banner-warn hidden-selected-banner hidden" role="status"></div>
     <div class="sticky-bar-inner">
-      <button id="deny-btn" type="button" class="danger">Deny</button>
-      <button id="approve-btn" type="button" class="primary" disabled>Approve (0)</button>
+      <button id="deny-btn" type="button" class="danger rc-btn-lg">Deny</button>
+      <button id="approve-btn" type="button" class="primary rc-btn-lg" disabled>Approve (0)</button>
     </div>
   </div>
 </div>`;
 
 const ITEMS_PAGE_BODY = `
-<main class="wrap">
-  <h1>agent-gate Items &amp; Controls</h1>
-  <section id="unlock-section" class="card">
-    <div id="unlock-status" class="banner hidden" role="status"></div>
-    <form id="unlock-form">
-      <label for="username">Username</label>
-      <input id="username" name="username" type="text" value="gate" readonly autocomplete="username">
-      <label for="passphrase">Vault Passphrase</label>
-      <input id="passphrase" name="password" type="password" autocomplete="current-password" required placeholder="Unlock with your password manager">
-      <button id="unlock-submit" type="submit" class="primary">Unlock</button>
-    </form>
-  </section>
-
-  <section id="items-section" class="hidden">
-    <div class="card">
-      <div class="ks-row">
-        <span id="ks-badge" class="badge badge-ok">Agents: ENABLED</span>
-        <button id="ks-toggle-btn" type="button" class="danger">Disable Agents (Kill Switch)</button>
+<main class="rc-page rc-page-full">
+  <section id="unlock-section" class="rc-auth-center">
+    <div class="rc-auth-card">
+      <div class="rc-auth-head">
+        <div class="rc-brand"><span class="rc-glyph">◈</span>agent-gate <span class="rc-mono muted">/ items</span></div>
+        <span class="rc-mono muted">ZK · RAM only</span>
+      </div>
+      <div class="rc-auth-body">
+        <div id="unlock-status" class="banner hidden" role="status"></div>
+        <form id="unlock-form">
+          <label for="username">Username</label>
+          <input id="username" class="rc-input-field" name="username" type="text" value="gate" readonly autocomplete="username">
+          <label for="passphrase">Vault Passphrase</label>
+          <input id="passphrase" class="rc-input-field" name="password" type="password" autocomplete="current-password" required placeholder="Unlock with your password manager">
+          <button id="unlock-submit" type="submit" class="primary rc-btn-lg">Unlock</button>
+        </form>
       </div>
     </div>
+  </section>
 
-    <div id="ops-status" class="banner hidden" role="status"></div>
-
-    <div class="card">
-      <div class="nav-row">
-        <select id="collection-select" aria-label="Collection">
-          <option value="">All collections</option>
-          <option value="inbox">Inbox</option>
-          <option value="vault">Vault</option>
+  <section id="items-section" class="rc-window rc-window-full hidden">
+    <div class="rc-cmd-bar">
+      <div class="rc-cmd-search">
+        <span class="rc-glyph" aria-hidden="true">◈</span>
+        <input id="search-input" class="rc-cmd-input" type="search" placeholder="Search subject, sender, #tag, or filename…" aria-label="Search items">
+        <kbd class="rc-kbd" aria-hidden="true">/</kbd>
+      </div>
+      <div class="rc-cmd-controls">
+        <div id="collection-seg" class="rc-seg" role="group" aria-label="Collection">
+          <button type="button" data-col="" class="active">All</button>
+          <button type="button" data-col="inbox">Inbox</button>
+          <button type="button" data-col="vault">Vault</button>
+        </div>
+        <select id="year-select" class="rc-btn" aria-label="Filter by year">
+          <option value="">All yrs</option>
         </select>
-        <input id="tag-filter-input" type="text" placeholder="Filter tag (e.g. tax)" aria-label="Tag filter">
-        <button id="apply-filter-btn" type="button" class="small">Apply</button>
+        <button id="sort-toggle-btn" type="button" class="rc-btn">Orig ↓</button>
+        <button id="load-all-btn" type="button" class="rc-btn">Load all</button>
+        <button id="lock-btn" type="button" class="rc-btn">Lock</button>
       </div>
-      <label for="search-input">Search loaded items</label>
-      <input id="search-input" type="search" placeholder="Search subject, sender, or filename">
     </div>
 
-    <div id="items-container"></div>
-    <div class="controls">
-      <button id="load-older-btn" type="button" class="hidden">Load older</button>
+    <div id="tag-chips" class="rc-chip-strip" role="group" aria-label="Tags"></div>
+
+    <div id="load-progress" class="rc-progress-wrap hidden" role="status">
+      <span id="load-progress-label" class="rc-mono">Loading…</span>
+      <div class="rc-progress-track"><div id="load-progress-fill" class="rc-progress-fill"></div></div>
+      <button id="load-cancel-btn" type="button" class="rc-btn-xs">Cancel</button>
     </div>
+
+    <div id="ops-status" class="banner rc-inline-status hidden" role="status"></div>
+
+    <div class="rc-split">
+      <div id="list-pane" class="rc-list-pane">
+        <div id="items-container"></div>
+        <div class="rc-list-footer">
+          <button id="load-older-btn" type="button" class="hidden">Load older</button>
+        </div>
+      </div>
+      <div id="inspector-pane" class="rc-inspector-pane">
+        <button id="mobile-back-btn" type="button" class="rc-mobile-back">← Back to list</button>
+        <div id="inspector-content" class="rc-insp-empty">Select an item to inspect</div>
+      </div>
+    </div>
+
+    <footer class="rc-bottom-bar">
+      <button id="ks-toggle-btn" type="button" class="rc-ks-btn rc-ks-on">
+        <span class="rc-ks-dot" aria-hidden="true"></span>
+        <span id="ks-label">Agents ON</span>
+      </button>
+      <div id="bulk-bar" class="rc-bulk-bar hidden">
+        <span id="bulk-count" class="rc-mono">0 selected</span>
+        <input id="bulk-tag-input" class="rc-input-field rc-bulk-input" type="text" placeholder="tag…" aria-label="Bulk tag">
+        <button id="bulk-add-btn" type="button" class="rc-btn-xs">+ Add</button>
+        <button id="bulk-rem-btn" type="button" class="rc-btn-xs">− Rem</button>
+        <button id="bulk-del-btn" type="button" class="rc-btn-xs danger-solid">Delete</button>
+        <button id="bulk-clear-btn" type="button" class="rc-btn-xs">Clear</button>
+      </div>
+      <div id="shortcut-hints" class="rc-hints">
+        <span class="rc-hint"><kbd class="rc-kbd">j/k</kbd> Move</span>
+        <span class="rc-hint"><kbd class="rc-kbd">X</kbd> Select</span>
+        <span class="rc-hint"><kbd class="rc-kbd">E</kbd> Edit</span>
+        <span class="rc-hint"><kbd class="rc-kbd">/</kbd> Search</span>
+        <span class="rc-hint"><kbd class="rc-kbd">L</kbd> Lock</span>
+      </div>
+    </footer>
   </section>
+
+  <div id="edit-modal-scrim" class="rc-modal-scrim hidden" role="dialog" aria-modal="true" aria-labelledby="edit-modal-title">
+    <div class="rc-modal">
+      <div class="rc-modal-head">
+        <div>
+          <div id="edit-modal-title" class="item-subject">Edit tags &amp; original date</div>
+          <div id="edit-modal-subtitle" class="muted"></div>
+        </div>
+        <kbd class="rc-kbd" aria-hidden="true">Esc</kbd>
+      </div>
+      <form id="edit-form">
+        <div class="rc-modal-body">
+          <div id="edit-status" class="banner hidden" role="status"></div>
+          <div>
+            <label for="edit-tags-input">Tags (comma-separated, max 5)</label>
+            <input id="edit-tags-input" class="rc-input-field" type="text" placeholder="tax, invoice">
+          </div>
+          <div>
+            <label for="edit-date-input">Original forwarded date (UTC)</label>
+            <input id="edit-date-input" class="rc-input-field rc-mono" type="date">
+            <div id="edit-date-note" class="muted rc-mono"></div>
+          </div>
+        </div>
+        <div class="rc-modal-foot">
+          <button id="edit-cancel-btn" type="button">Cancel</button>
+          <button id="edit-save-btn" type="submit" class="primary">Save changes ↵</button>
+        </div>
+      </form>
+    </div>
+  </div>
 </main>`;
 
 const TAG_RE = /^[a-z0-9-]{1,32}$/;
 const REQUEST_ID_RE = /^[A-Za-z0-9_-]{16,64}$/;
+const PATCH_ITEM_ALLOWED_KEYS = new Set(["tags", "forwarded_date", "summary"]);
+const SUMMARY_ALLOWED_KEYS = new Set(["iv", "ct"]);
+const BULK_TAGS_ALLOWED_KEYS = new Set(["ids", "add", "remove"]);
+const BULK_DELETE_ALLOWED_KEYS = new Set(["ids"]);
+
+function normalizeAndValidateTags(
+  raw: unknown,
+  maxTags: number = LIMITS.MAX_TAGS,
+): { ok: true; tags: string[] } | { ok: false; message: string } {
+  if (!Array.isArray(raw)) {
+    return { ok: false, message: "tags must be an array of strings" };
+  }
+  const seen = new Set<string>();
+  const tags: string[] = [];
+  for (const entry of raw) {
+    if (typeof entry !== "string") {
+      return { ok: false, message: "each tag must be a string" };
+    }
+    const tag = entry.trim().toLowerCase();
+    if (!TAG_RE.test(tag)) {
+      return { ok: false, message: "tags must match ^[a-z0-9-]{1,32}$" };
+    }
+    if (!seen.has(tag)) {
+      seen.add(tag);
+      tags.push(tag);
+    }
+  }
+  if (tags.length > maxTags) {
+    return { ok: false, message: `at most ${maxTags} tags are allowed` };
+  }
+  return { ok: true, tags };
+}
+
+function validateBulkIds(
+  raw: unknown,
+  maxIds: number,
+): { ok: true; ids: string[] } | { ok: false; message: string } {
+  if (!Array.isArray(raw) || raw.length < 1 || raw.length > maxIds) {
+    return {
+      ok: false,
+      message: `ids must be an array of 1..${maxIds} item ID strings`,
+    };
+  }
+  const seen = new Set<string>();
+  const ids: string[] = [];
+  for (const entry of raw) {
+    if (typeof entry !== "string" || entry.trim().length === 0) {
+      return { ok: false, message: "each id must be a non-empty string" };
+    }
+    const id = entry.trim();
+    if (!seen.has(id)) {
+      seen.add(id);
+      ids.push(id);
+    }
+  }
+  return { ok: true, ids };
+}
+
+function validateResealedSummary(
+  raw: unknown,
+): { ok: true; summary: SealedPayload } | { ok: false; message: string } {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return { ok: false, message: "summary must be an object with iv and ct" };
+  }
+  const obj = raw as Record<string, unknown>;
+  for (const k of Object.keys(obj)) {
+    if (!SUMMARY_ALLOWED_KEYS.has(k)) {
+      return { ok: false, message: "summary contains unrecognized field" };
+    }
+  }
+  if (typeof obj.iv !== "string" || typeof obj.ct !== "string") {
+    return { ok: false, message: "summary.iv and summary.ct must be base64url strings" };
+  }
+  let ivBytes: Uint8Array;
+  let ctBytes: Uint8Array;
+  try {
+    ivBytes = fromBase64Url(obj.iv);
+    ctBytes = fromBase64Url(obj.ct);
+  } catch {
+    return { ok: false, message: "summary.iv or summary.ct is invalid base64url" };
+  }
+  if (ivBytes.byteLength !== 12) {
+    return { ok: false, message: "summary.iv must decode to exactly 12 bytes" };
+  }
+  if (
+    ctBytes.byteLength < 16 ||
+    ctBytes.byteLength > LIMITS.MAX_VAULT_SUMMARY_CT_BYTES
+  ) {
+    return {
+      ok: false,
+      message: `summary.ct must decode to 16..${LIMITS.MAX_VAULT_SUMMARY_CT_BYTES} bytes`,
+    };
+  }
+  return { ok: true, summary: { iv: obj.iv, ct: obj.ct } };
+}
 
 export interface WebDeps {
   blobStore?: BlobStore;
@@ -205,9 +393,18 @@ export async function handleWebRequest(
     return null;
   }
 
-  const isItemDeletePath =
+  const isBulkTagsPath = pathname === "/api/items/bulk-tags";
+  const isBulkDeletePath = pathname === "/api/items/bulk-delete";
+  const isInboxBodyPath =
+    pathname.startsWith("/api/items/") && pathname.endsWith("/inbox-body");
+  const isVaultBodyPath =
+    pathname.startsWith("/api/items/") && pathname.endsWith("/body");
+  const isItemPath =
     pathname.startsWith("/api/items/") &&
-    !pathname.endsWith("/body") &&
+    !isBulkTagsPath &&
+    !isBulkDeletePath &&
+    !isVaultBodyPath &&
+    !isInboxBodyPath &&
     pathname.slice("/api/items/".length).length > 0 &&
     !pathname.slice("/api/items/".length).includes("/");
 
@@ -219,10 +416,13 @@ export async function handleWebRequest(
     pathname === "/items" ||
     pathname === "/api/items" ||
     pathname === "/api/agents-enabled" ||
-    isItemDeletePath ||
+    isBulkTagsPath ||
+    isBulkDeletePath ||
+    isInboxBodyPath ||
+    isVaultBodyPath ||
+    isItemPath ||
     pathname.startsWith("/approve/") ||
-    pathname.startsWith("/api/approve/") ||
-    (pathname.startsWith("/api/items/") && pathname.endsWith("/body"));
+    pathname.startsWith("/api/approve/");
 
   if (!isKnownWebRoute) {
     return null;
@@ -650,8 +850,29 @@ export async function handleWebRequest(
     });
   }
 
+  // GET /api/items/:id/inbox-body (inbox-only body preview; 404 on vault)
+  if (isInboxBodyPath) {
+    const itemId = pathname.slice("/api/items/".length, -"/inbox-body".length);
+    if (!itemId || itemId.includes("/")) return null;
+    if (request.method !== "GET") {
+      return new Response(null, {
+        status: 405,
+        headers: { Allow: "GET", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" },
+      });
+    }
+    const session = await verifyBearerSession(request, config);
+    if (!session.ok) {
+      return jsonErr("Unauthorized", traceId, 401);
+    }
+    const body = await doStub.getInboxItemBody(itemId);
+    if (!body) {
+      return jsonErr("Inbox item not found", traceId, 404);
+    }
+    return jsonOk(body);
+  }
+
   // GET /api/items/:id/body (vault-only body preview)
-  if (pathname.startsWith("/api/items/") && pathname.endsWith("/body")) {
+  if (isVaultBodyPath) {
     const itemId = pathname.slice("/api/items/".length, -"/body".length);
     if (!itemId || itemId.includes("/")) return null;
     if (request.method !== "GET") {
@@ -740,13 +961,301 @@ export async function handleWebRequest(
     return jsonOk(result);
   }
 
-  // DELETE /api/items/:id (delete blobs FIRST, then SQLite atomically)
-  if (isItemDeletePath) {
+  // POST /api/items/bulk-tags (MUST match before /api/items/:id)
+  if (isBulkTagsPath) {
+    if (request.method !== "POST") {
+      return new Response(null, {
+        status: 405,
+        headers: { Allow: "POST", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" },
+      });
+    }
+    const guard = checkMutatingOriginAndContentType(request, config, true);
+    if (!guard.ok) {
+      return jsonErr(guard.message, traceId, guard.status);
+    }
+    const session = await verifyBearerSession(request, config);
+    if (!session.ok) {
+      return jsonErr("Unauthorized", traceId, 401);
+    }
+    const bodyRes = await readJsonBodyLimited(request);
+    if (!bodyRes.ok) {
+      return jsonErr(bodyRes.message, traceId, bodyRes.status);
+    }
+    const rawObj =
+      bodyRes.value && typeof bodyRes.value === "object" && !Array.isArray(bodyRes.value)
+        ? (bodyRes.value as Record<string, unknown>)
+        : null;
+    if (!rawObj) {
+      return jsonErr("Expected JSON object", traceId, 400);
+    }
+    for (const k of Object.keys(rawObj)) {
+      if (!BULK_TAGS_ALLOWED_KEYS.has(k)) {
+        return jsonErr("Unrecognized field in request body", traceId, 400);
+      }
+    }
+    const idsRes = validateBulkIds(rawObj.ids, LIMITS.BULK_TAGS_MAX_IDS);
+    if (!idsRes.ok) {
+      return jsonErr(idsRes.message, traceId, 400);
+    }
+    let addTags: string[] = [];
+    if (rawObj.add !== undefined) {
+      const addRes = normalizeAndValidateTags(rawObj.add, LIMITS.MAX_TAGS);
+      if (!addRes.ok) return jsonErr(addRes.message, traceId, 400);
+      addTags = addRes.tags;
+    }
+    let removeTags: string[] = [];
+    if (rawObj.remove !== undefined) {
+      const remRes = normalizeAndValidateTags(rawObj.remove, 50);
+      if (!remRes.ok) return jsonErr(remRes.message, traceId, 400);
+      removeTags = remRes.tags;
+    }
+    if (addTags.length === 0 && removeTags.length === 0) {
+      return jsonErr("Specify at least one tag in add or remove", traceId, 400);
+    }
+    const removeSet = new Set(removeTags);
+    if (addTags.some((t) => removeSet.has(t))) {
+      return jsonErr("add and remove must not overlap", traceId, 400);
+    }
+
+    const result = await doStub.bulkUpdateTags({
+      ids: idsRes.ids,
+      add: addTags,
+      remove: removeTags,
+    });
+    logEvent(config, {
+      traceId,
+      event: "items.bulk_tags",
+      outcome: "ok",
+      itemCount: idsRes.ids.length,
+      updatedCount: result.updatedIds.length,
+      skippedCount: result.skippedMaxTagsIds.length,
+      status: 200,
+      ipTag,
+      durationMs: Date.now() - startedAt,
+    });
+    return jsonOk(result);
+  }
+
+  // POST /api/items/bulk-delete (MUST match before /api/items/:id; deleteMany + 200-blob cap)
+  if (isBulkDeletePath) {
+    if (request.method !== "POST") {
+      return new Response(null, {
+        status: 405,
+        headers: { Allow: "POST", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" },
+      });
+    }
+    const guard = checkMutatingOriginAndContentType(request, config, true);
+    if (!guard.ok) {
+      return jsonErr(guard.message, traceId, guard.status);
+    }
+    const session = await verifyBearerSession(request, config);
+    if (!session.ok) {
+      return jsonErr("Unauthorized", traceId, 401);
+    }
+    const bodyRes = await readJsonBodyLimited(request);
+    if (!bodyRes.ok) {
+      return jsonErr(bodyRes.message, traceId, bodyRes.status);
+    }
+    const rawObj =
+      bodyRes.value && typeof bodyRes.value === "object" && !Array.isArray(bodyRes.value)
+        ? (bodyRes.value as Record<string, unknown>)
+        : null;
+    if (!rawObj) {
+      return jsonErr("Expected JSON object", traceId, 400);
+    }
+    for (const k of Object.keys(rawObj)) {
+      if (!BULK_DELETE_ALLOWED_KEYS.has(k)) {
+        return jsonErr("Unrecognized field in request body", traceId, 400);
+      }
+    }
+    const idsRes = validateBulkIds(rawObj.ids, LIMITS.BULK_DELETE_MAX_IDS);
+    if (!idsRes.ok) {
+      return jsonErr(idsRes.message, traceId, 400);
+    }
+
+    const lookup = await doStub.getItemsDeleteInfo(idsRes.ids);
+    const deletedIds: string[] = [];
+    const failedIds: string[] = [];
+    const deferredIds: string[] = [];
+    const blobStore = deps?.blobStore ?? new R2BlobStore(env.BLOBS);
+    const blobStart = Date.now();
+    let blobsDeleted = 0;
+
+    for (let idx = 0; idx < lookup.found.length; idx++) {
+      const info = lookup.found[idx];
+      if (
+        blobsDeleted > 0 &&
+        blobsDeleted + info.attachmentCount > LIMITS.BULK_DELETE_MAX_BLOBS
+      ) {
+        for (let j = idx; j < lookup.found.length; j++) {
+          deferredIds.push(lookup.found[j].id);
+        }
+        break;
+      }
+
+      if (info.attachmentCount > 0) {
+        const keys: string[] = [];
+        for (let i = 0; i < info.attachmentCount; i++) {
+          keys.push(`${info.collection}/${info.id}/${i}`);
+        }
+        try {
+          await blobStore.deleteMany(keys);
+        } catch {
+          failedIds.push(info.id);
+          continue;
+        }
+      }
+
+      const deleted = await doStub.deleteItem(info.id);
+      if (deleted) {
+        deletedIds.push(info.id);
+        blobsDeleted += info.attachmentCount;
+      } else {
+        lookup.missingIds.push(info.id);
+      }
+    }
+    const blobMs = Date.now() - blobStart;
+
+    if (failedIds.length > 0) {
+      await sendThrottledErrorAlert(
+        config,
+        doStub,
+        { event: "items.bulk_delete", errorCode: "blob_delete_failed" },
+        fetchFn,
+      );
+    }
+
+    const tagsSummary = await doStub.tagsList();
+    logEvent(config, {
+      traceId,
+      event: "items.bulk_delete",
+      outcome: failedIds.length > 0 ? "reject" : "ok",
+      errorCode: failedIds.length > 0 ? "blob_delete_failed" : undefined,
+      deletedCount: deletedIds.length,
+      failedCount: failedIds.length,
+      attachmentCount: blobsDeleted,
+      blobMs,
+      status: 200,
+      ipTag,
+      durationMs: Date.now() - startedAt,
+    });
+    return jsonOk({
+      deletedIds,
+      failedIds,
+      missingIds: lookup.missingIds,
+      deferredIds,
+      tagsSummary,
+    });
+  }
+
+  // PATCH / DELETE /api/items/:id
+  if (isItemPath) {
     const itemId = pathname.slice("/api/items/".length);
+    if (request.method === "PATCH") {
+      const guard = checkMutatingOriginAndContentType(request, config, true);
+      if (!guard.ok) {
+        return jsonErr(guard.message, traceId, guard.status);
+      }
+      const session = await verifyBearerSession(request, config);
+      if (!session.ok) {
+        return jsonErr("Unauthorized", traceId, 401);
+      }
+      const bodyRes = await readJsonBodyLimited(request);
+      if (!bodyRes.ok) {
+        return jsonErr(bodyRes.message, traceId, bodyRes.status);
+      }
+      const rawObj =
+        bodyRes.value && typeof bodyRes.value === "object" && !Array.isArray(bodyRes.value)
+          ? (bodyRes.value as Record<string, unknown>)
+          : null;
+      if (!rawObj) {
+        return jsonErr("Expected JSON object", traceId, 400);
+      }
+      for (const k of Object.keys(rawObj)) {
+        if (!PATCH_ITEM_ALLOWED_KEYS.has(k)) {
+          return jsonErr("Unrecognized field in request body", traceId, 400);
+        }
+      }
+
+      const hasTags = "tags" in rawObj;
+      const hasForwardedDate = "forwarded_date" in rawObj;
+      const hasSummary = "summary" in rawObj;
+      if (!hasTags && !hasForwardedDate && !hasSummary) {
+        return jsonErr("At least one of tags, forwarded_date, or summary is required", traceId, 400);
+      }
+
+      let tags: string[] | undefined;
+      if (hasTags) {
+        const tRes = normalizeAndValidateTags(rawObj.tags, LIMITS.MAX_TAGS);
+        if (!tRes.ok) return jsonErr(tRes.message, traceId, 400);
+        tags = tRes.tags;
+      }
+
+      let forwardedDate: string | null | undefined;
+      if (hasForwardedDate) {
+        if (rawObj.forwarded_date === null) {
+          forwardedDate = null;
+        } else if (typeof rawObj.forwarded_date === "string") {
+          const parsedMs = parseStrictIso8601(rawObj.forwarded_date.trim());
+          if (parsedMs === null) {
+            return jsonErr("forwarded_date must be a valid strict ISO-8601 string or null", traceId, 400);
+          }
+          const minMs = Date.UTC(LIMITS.MIN_FORWARDED_DATE_YEAR, 0, 1);
+          const maxMs = Date.now() + LIMITS.FORWARDED_DATE_FUTURE_SKEW_MS;
+          if (parsedMs < minMs || parsedMs > maxMs) {
+            return jsonErr("forwarded_date is out of allowed bounds (>= 1990, <= now + 48h)", traceId, 400);
+          }
+          forwardedDate = new Date(parsedMs).toISOString();
+        } else {
+          return jsonErr("forwarded_date must be an ISO-8601 string or null", traceId, 400);
+        }
+      }
+
+      let summary: SealedPayload | undefined;
+      if (hasSummary) {
+        const sRes = validateResealedSummary(rawObj.summary);
+        if (!sRes.ok) return jsonErr(sRes.message, traceId, 400);
+        summary = sRes.summary;
+      }
+
+      const result = await doStub.updateItem({
+        id: itemId,
+        tags,
+        hasForwardedDate,
+        forwardedDate,
+        summary,
+      });
+      if (!result.ok) {
+        logEvent(config, {
+          traceId,
+          event: "items.update",
+          outcome: "reject",
+          errorCode: result.errorCode,
+          itemId,
+          status: result.status,
+          ipTag,
+          durationMs: Date.now() - startedAt,
+        });
+        return jsonErr(result.message, traceId, result.status);
+      }
+      logEvent(config, {
+        traceId,
+        event: "items.update",
+        outcome: "ok",
+        itemId: result.id,
+        collection: result.collection,
+        tagCount: result.tags.length,
+        status: 200,
+        ipTag,
+        durationMs: Date.now() - startedAt,
+      });
+      return jsonOk(result);
+    }
+
     if (request.method !== "DELETE") {
       return new Response(null, {
         status: 405,
-        headers: { Allow: "DELETE", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" },
+        headers: { Allow: "PATCH, DELETE", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" },
       });
     }
     const guard = checkMutatingOriginAndContentType(request, config, false);
@@ -765,10 +1274,13 @@ export async function handleWebRequest(
 
     const blobStore = deps?.blobStore ?? new R2BlobStore(env.BLOBS);
     const blobStart = Date.now();
-    for (let i = 0; i < info.attachmentCount; i++) {
-      const key = `${info.collection}/${info.id}/${i}`;
+    if (info.attachmentCount > 0) {
+      const keys: string[] = [];
+      for (let i = 0; i < info.attachmentCount; i++) {
+        keys.push(`${info.collection}/${info.id}/${i}`);
+      }
       try {
-        await blobStore.delete(key);
+        await blobStore.deleteMany(keys);
       } catch {
         const blobMs = Date.now() - blobStart;
         logEvent(config, {
@@ -799,6 +1311,7 @@ export async function handleWebRequest(
     if (!deleted) {
       return jsonErr("Item not found", traceId, 404);
     }
+    const tagsSummary = await doStub.tagsList();
     logEvent(config, {
       traceId,
       event: "items.delete",
@@ -812,7 +1325,7 @@ export async function handleWebRequest(
       ipTag,
       durationMs: Date.now() - startedAt,
     });
-    return jsonOk({ ok: true, id: info.id });
+    return jsonOk({ ok: true, id: info.id, tagsSummary });
   }
 
   // PUT /api/agents-enabled (Kill Switch)

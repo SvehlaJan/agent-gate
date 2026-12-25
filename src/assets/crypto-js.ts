@@ -4,6 +4,7 @@ export const CRYPTO_JS = `(function () {
   var encoder = new TextEncoder();
   var decoder = new TextDecoder();
   var VAULT_PRIV_AAD = encoder.encode("v=1|alg=A256GCM|purpose=vault-private-key");
+  var HTML_ENTITY_RE = /&(?:(lt)|(gt)|(amp)|(quot)|(apos)|(nbsp)|#(\\d+)|#x([0-9a-f]+));/gi;
 
   function toBase64Url(bytes) {
     var bin = "";
@@ -28,6 +29,103 @@ export const CRYPTO_JS = `(function () {
     return encoder.encode(
       "v=1|alg=RSA-OAEP-256+A256GCM|id=" + itemId + "|collection=vault|part=" + part
     );
+  }
+
+  function stripRawTagBlock(input, tagName) {
+    var lower = input.replace(/[A-Z]/g, function (c) { return c.toLowerCase(); });
+    var open = "<" + tagName;
+    var close = "</" + tagName;
+    var out = "";
+    var pos = 0;
+
+    while (pos < input.length) {
+      var start = lower.indexOf(open, pos);
+      if (start === -1) {
+        out += input.slice(pos);
+        break;
+      }
+      var next = lower[start + open.length];
+      if (next !== undefined && next !== ">" && next !== "/" && !/\\s/.test(next)) {
+        out += input.slice(pos, start + open.length);
+        pos = start + open.length;
+        continue;
+      }
+      out += input.slice(pos, start);
+      if (next === undefined) break;
+      var openEnd = lower.indexOf(">", start + open.length);
+      if (openEnd === -1) break;
+
+      var searchPos = openEnd + 1;
+      var nextPos = input.length;
+      while (searchPos < lower.length) {
+        var closeStart = lower.indexOf(close, searchPos);
+        if (closeStart === -1) break;
+        var i = closeStart + close.length;
+        while (i < lower.length && /\\s/.test(lower[i])) i++;
+        if (i < lower.length && lower[i] === ">") {
+          nextPos = i + 1;
+          break;
+        }
+        searchPos = i;
+      }
+      pos = nextPos;
+    }
+    return out;
+  }
+
+  function stripHtmlComments(input) {
+    var out = "";
+    var pos = 0;
+    while (pos < input.length) {
+      var start = input.indexOf("<!--", pos);
+      if (start === -1) {
+        out += input.slice(pos);
+        break;
+      }
+      out += input.slice(pos, start);
+      var end = input.indexOf("-->", start + 4);
+      if (end === -1) break;
+      pos = end + 3;
+    }
+    return out;
+  }
+
+  function decodeHtmlEntities(input) {
+    return input.replace(HTML_ENTITY_RE, function (match, lt, gt, amp, quot, apos, nbsp, dec, hex) {
+      if (lt) return "<";
+      if (gt) return ">";
+      if (amp) return "&";
+      if (quot) return '"';
+      if (apos) return "'";
+      if (nbsp) return " ";
+      if (dec || hex) {
+        var cp = dec ? parseInt(dec, 10) : parseInt(hex, 16);
+        if (isFinite(cp) && cp >= 0x20 && cp <= 0x10ffff) {
+          return String.fromCodePoint(cp);
+        }
+        return "";
+      }
+      return match;
+    });
+  }
+
+  function stripHtmlToText(html, maxChars) {
+    var limit = typeof maxChars === "number" && maxChars > 0 ? maxChars : 65536;
+    if (!html) return "";
+    var maxRaw = Math.min(html.length, Math.max(limit * 4, 65536));
+    var prefix = html.slice(0, maxRaw);
+    var cleaned = stripHtmlComments(
+      stripRawTagBlock(stripRawTagBlock(prefix, "script"), "style")
+    )
+      .replace(/<br\\s*\\/?>/gi, "\\n")
+      .replace(/<\\/?(?:p|div|tr|li|h[1-6]|blockquote)\\b[^<>]*>/gi, "\\n")
+      .replace(/<[^<>]*>/g, "");
+    return decodeHtmlEntities(cleaned)
+      .replace(/\\r\\n?/g, "\\n")
+      .replace(/[ \\t]+\\n/g, "\\n")
+      .replace(/\\n{3,}/g, "\\n\\n")
+      .trim()
+      .slice(0, limit);
   }
 
   async function deriveFromPassphrase(passphrase, kdfParams) {
@@ -173,9 +271,58 @@ export const CRYPTO_JS = `(function () {
     return JSON.parse(decoder.decode(new Uint8Array(pt)));
   }
 
+  async function resealVaultSummary(privateKey, wrappedKeyB64Url, itemId, oldPayload, mutator) {
+    var itemKeyRaw = null;
+    try {
+      itemKeyRaw = await unwrapItemKey(privateKey, wrappedKeyB64Url);
+      var currentSummary = await decryptVaultPart(itemKeyRaw, itemId, "summary", oldPayload);
+      var updatedSummary = mutator(currentSummary);
+      var aad = buildVaultAad(itemId, "summary");
+      var aesKey = await crypto.subtle.importKey(
+        "raw",
+        itemKeyRaw,
+        { name: "AES-GCM", length: 256 },
+        false,
+        ["encrypt", "decrypt"]
+      );
+
+      var iv = new Uint8Array(12);
+      var ivB64;
+      do {
+        crypto.getRandomValues(iv);
+        ivB64 = toBase64Url(iv);
+      } while (ivB64 === oldPayload.iv);
+
+      var ptBytes = encoder.encode(JSON.stringify(updatedSummary));
+      var ctBuf = await crypto.subtle.encrypt(
+        { name: "AES-GCM", iv: iv, additionalData: aad },
+        aesKey,
+        ptBytes
+      );
+      var ctBytes = new Uint8Array(ctBuf);
+
+      // Round-trip decrypt verification before sending to server.
+      var verifyPt = await crypto.subtle.decrypt(
+        { name: "AES-GCM", iv: iv, additionalData: aad },
+        aesKey,
+        ctBytes
+      );
+      var verifiedObj = JSON.parse(decoder.decode(new Uint8Array(verifyPt)));
+
+      return {
+        iv: ivB64,
+        ct: toBase64Url(ctBytes),
+        summary: verifiedObj
+      };
+    } finally {
+      if (itemKeyRaw) itemKeyRaw.fill(0);
+    }
+  }
+
   window.AgentGateCrypto = {
     toBase64Url: toBase64Url,
     fromBase64Url: fromBase64Url,
+    stripHtmlToText: stripHtmlToText,
     deriveFromPassphrase: deriveFromPassphrase,
     generateAndWrapVaultKey: generateAndWrapVaultKey,
     unwrapVaultPrivateKey: unwrapVaultPrivateKey,
@@ -185,7 +332,8 @@ export const CRYPTO_JS = `(function () {
     },
     decryptVaultBody: function (itemKeyRaw, itemId, payload) {
       return decryptVaultPart(itemKeyRaw, itemId, "body", payload);
-    }
+    },
+    resealVaultSummary: resealVaultSummary
   };
 })();
 `;

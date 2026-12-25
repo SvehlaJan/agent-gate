@@ -1,16 +1,84 @@
 import { LIMITS } from "../config";
+import { parseStrictIso8601 } from "../date";
 
 const TEXT_SCAN_CHARS = 2048;
 const HTML_RAW_PREFIX_CHARS = 16 * 1024;
 const HTML_TEXT_SCAN_CHARS = 2048;
-const FORWARD_HEADER_WINDOW_CHARS = 512;
+const FORWARD_HEADER_WINDOW_CHARS = 1024;
 const MAX_FORWARDED_FROM_CHARS = 500;
+const MAX_FORWARDED_DATE_CHARS = 128;
 const MAX_EXTENSION_CHARS = 16;
 
-const FORWARD_MARKER_RE = /(?:forwarded message|original message)/i;
-const FROM_LINE_RE = /^[ \t]*from:[ \t]*(.+)$/im;
+const FORWARD_MARKER_RE =
+  /(?:forwarded message|original message|přeposlaná zpráva|původní zpráva|začátek přeposlané zprávy)/i;
+const FROM_LINE_RE = /^[ \t]*(?:from|od):[ \t]*(.+)$/im;
+const DATE_LINE_RE = /^[ \t]*(?:date|sent|datum|odesláno):[ \t]*(.+)$/im;
+const AMBIGUOUS_SLASH_DATE_RE = /^\d{1,2}\/\d{1,2}\/\d{4}\b/;
+const SPACE_ISO_RE =
+  /^(\d{4})-(\d{2})-(\d{2})[ \t]+(\d{1,2}):(\d{2})(?::(\d{2}))?(?:[ \t]*(Z|[+-]\d{2}:?\d{2}))?$/i;
+const EU_NUMERIC_DATE_RE =
+  /^(?:(?:po|út|st|čt|pá|so|ne|mon|tue|wed|thu|fri|sat|sun|monday|tuesday|wednesday|thursday|friday|saturday|sunday|pondělí|úterý|středa|čtvrtek|pátek|sobota|neděle)\.?,?[ \t]+)?(\d{1,2})\.[ \t]*(\d{1,2})\.[ \t]*(\d{4})(?:(?:[ \t]+v|,?[ \t]+at|,)?[ \t]+(\d{1,2}):(\d{2})(?::(\d{2}))?)?$/i;
+const CZECH_MONTH_DATE_RE =
+  /^(?:(?:po|út|st|čt|pá|so|ne|pondělí|úterý|středa|čtvrtek|pátek|sobota|neděle)\.?,?[ \t]+)?(\d{1,2})\.[ \t]*([a-záčďéěíňóřšťúůýž]+)[ \t]+(\d{4})(?:(?:[ \t]+v|,)?[ \t]+(\d{1,2}):(\d{2})(?::(\d{2}))?)?$/i;
+const EN_MONTH_FIRST_RE =
+  /^(?:on[ \t]+)?(?:(?:mon|tue|wed|thu|fri|sat|sun|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\.?,?[ \t]+)?([a-z]+)[ \t]+(\d{1,2})(?:st|nd|rd|th)?,?[ \t]+(\d{4})(?:(?:,?[ \t]+at|,)?[ \t]+(\d{1,2}):(\d{2})(?::(\d{2}))?(?:[ \t]*(am|pm))?)?$/i;
+const EN_DAY_FIRST_RE =
+  /^(?:on[ \t]+)?(?:(?:mon|tue|wed|thu|fri|sat|sun|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\.?,?[ \t]+)?(\d{1,2})(?:st|nd|rd|th)?[ \t]+([a-z]+),?[ \t]+(\d{4})(?:(?:,?[ \t]+at|,)?[ \t]+(\d{1,2}):(\d{2})(?::(\d{2}))?(?:[ \t]*(am|pm))?)?$/i;
 const HTML_ENTITY_RE =
   /&(?:(lt)|(gt)|(amp)|(quot)|(apos)|(nbsp)|#(\d+)|#x([0-9a-f]+));/gi;
+
+const CZECH_MONTHS: Readonly<Record<string, number>> = Object.freeze({
+  ledna: 1,
+  leden: 1,
+  února: 2,
+  únor: 2,
+  března: 3,
+  březen: 3,
+  dubna: 4,
+  duben: 4,
+  května: 5,
+  květen: 5,
+  června: 6,
+  červen: 6,
+  července: 7,
+  červenec: 7,
+  srpna: 8,
+  srpen: 8,
+  září: 9,
+  října: 10,
+  říjen: 10,
+  listopadu: 11,
+  listopad: 11,
+  prosince: 12,
+  prosinec: 12,
+});
+
+const EN_MONTHS: Readonly<Record<string, number>> = Object.freeze({
+  jan: 1,
+  january: 1,
+  feb: 2,
+  february: 2,
+  mar: 3,
+  march: 3,
+  apr: 4,
+  april: 4,
+  may: 5,
+  jun: 6,
+  june: 6,
+  jul: 7,
+  july: 7,
+  aug: 8,
+  august: 8,
+  sep: 9,
+  sept: 9,
+  september: 9,
+  oct: 10,
+  october: 10,
+  nov: 11,
+  november: 11,
+  dec: 12,
+  december: 12,
+});
 
 const INLINE_TEXT_MIMES = new Set([
   "text/calendar",
@@ -119,6 +187,27 @@ function stripHtmlComments(input: string): string {
   return out;
 }
 
+/**
+ * Linear, non-backtracking HTML-to-plain-text stripper for safe text-only
+ * previews (docs/designs/items-triage-and-retention.md §4.2, §4.4).
+ */
+export function stripHtmlToText(html: string, maxChars: number): string {
+  const maxRawChars = Math.min(html.length, Math.max(maxChars * 4, 64 * 1024));
+  const prefix = html.slice(0, maxRawChars);
+  const withoutBlocks = stripHtmlComments(
+    stripRawTagBlock(stripRawTagBlock(prefix, "script"), "style"),
+  )
+    .replace(/<br\s*\/?>/gi, "\n")
+    .replace(/<\/?(?:p|div|tr|li|h[1-6]|blockquote)\b[^<>]*>/gi, "\n")
+    .replace(/<[^<>]*>/g, "");
+  const decoded = decodeHtmlEntities(withoutBlocks)
+    .replace(/\r\n?/g, "\n")
+    .replace(/[ \t]+\n/g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+  return decoded.slice(0, maxChars);
+}
+
 function stripHtmlPrefix(html: string): string {
   const prefix = html.slice(0, HTML_RAW_PREFIX_CHARS);
   const withoutBlocks = stripHtmlComments(
@@ -130,14 +219,18 @@ function stripHtmlPrefix(html: string): string {
   return decodeHtmlEntities(withoutBlocks).slice(0, HTML_TEXT_SCAN_CHARS);
 }
 
-function findForwardedFromInText(content: string): string | null {
+function findForwardHeaderWindow(content: string): string | null {
   const markerMatch = FORWARD_MARKER_RE.exec(content);
   if (!markerMatch) return null;
-
-  const afterMarker = content.slice(
+  return content.slice(
     markerMatch.index + markerMatch[0].length,
     markerMatch.index + markerMatch[0].length + FORWARD_HEADER_WINDOW_CHARS,
   );
+}
+
+function findForwardedFromInText(content: string): string | null {
+  const afterMarker = findForwardHeaderWindow(content);
+  if (!afterMarker) return null;
   const fromMatch = FROM_LINE_RE.exec(afterMarker);
   if (!fromMatch) return null;
 
@@ -149,7 +242,7 @@ function findForwardedFromInText(content: string): string | null {
 }
 
 /**
- * Best-effort extraction of the original sender `From:` line inside a
+ * Best-effort extraction of the original sender `From:` / `Od:` line inside a
  * forwarded email header block (docs/ARCHITECTURE.md §3).
  */
 export function extractForwardedFrom(
@@ -162,6 +255,216 @@ export function extractForwardedFrom(
   }
   if (html) {
     return findForwardedFromInText(stripHtmlPrefix(html));
+  }
+  return null;
+}
+
+function buildValidUtcMs(
+  year: number,
+  month: number,
+  day: number,
+  hour = 0,
+  minute = 0,
+  second = 0,
+): number | null {
+  if (
+    year < LIMITS.MIN_FORWARDED_DATE_YEAR ||
+    month < 1 ||
+    month > 12 ||
+    day < 1 ||
+    day > 31 ||
+    hour < 0 ||
+    hour > 23 ||
+    minute < 0 ||
+    minute > 59 ||
+    second < 0 ||
+    second > 59
+  ) {
+    return null;
+  }
+  const ts = Date.UTC(year, month - 1, day, hour, minute, second);
+  const check = new Date(ts);
+  if (
+    check.getUTCFullYear() !== year ||
+    check.getUTCMonth() !== month - 1 ||
+    check.getUTCDate() !== day
+  ) {
+    return null;
+  }
+  return ts;
+}
+
+function to24Hour(hourRaw: number, ampm?: string): number | null {
+  if (!ampm) return hourRaw >= 0 && hourRaw <= 23 ? hourRaw : null;
+  if (hourRaw < 1 || hourRaw > 12) return null;
+  const lower = ampm.toLowerCase();
+  if (lower === "am") return hourRaw === 12 ? 0 : hourRaw;
+  if (lower === "pm") return hourRaw === 12 ? 12 : hourRaw + 12;
+  return null;
+}
+
+function parseForwardedDateCandidate(rawLine: string): number | null {
+  const cleaned = rawLine
+    .replace(/[\u00a0\u202f]/g, " ")
+    .replace(/[\x00-\x1f\x7f]/g, "")
+    .replace(/[ \t]+/g, " ")
+    .trim()
+    .slice(0, MAX_FORWARDED_DATE_CHARS);
+  if (!cleaned) return null;
+
+  // Never guess ambiguous numeric slash dates (MM/DD/YYYY vs DD/MM/YYYY).
+  if (AMBIGUOUS_SLASH_DATE_RE.test(cleaned)) {
+    return null;
+  }
+
+  // 1a. Strict ISO-8601 date or timestamp.
+  const strictIso = parseStrictIso8601(cleaned);
+  if (strictIso !== null) {
+    return strictIso;
+  }
+
+  // 1b. Space-separated ISO (`YYYY-MM-DD HH:MM[:SS] [offset]`).
+  const spaceIsoMatch = SPACE_ISO_RE.exec(cleaned);
+  if (spaceIsoMatch) {
+    const year = Number(spaceIsoMatch[1]);
+    const month = Number(spaceIsoMatch[2]);
+    const day = Number(spaceIsoMatch[3]);
+    const hour = Number(spaceIsoMatch[4]);
+    const minute = Number(spaceIsoMatch[5]);
+    const second = spaceIsoMatch[6] ? Number(spaceIsoMatch[6]) : 0;
+    const rawTz = spaceIsoMatch[7];
+    if (rawTz) {
+      const tzNorm =
+        rawTz.toUpperCase() === "Z"
+          ? "Z"
+          : rawTz.includes(":")
+            ? rawTz
+            : `${rawTz.slice(0, 3)}:${rawTz.slice(3)}`;
+      const isoStr = `${spaceIsoMatch[1]}-${spaceIsoMatch[2]}-${spaceIsoMatch[3]}T${String(hour).padStart(2, "0")}:${spaceIsoMatch[5]}:${String(second).padStart(2, "0")}${tzNorm}`;
+      const ts = parseStrictIso8601(isoStr);
+      if (ts !== null) return ts;
+    } else {
+      const ts = buildValidUtcMs(year, month, day, hour, minute, second);
+      if (ts !== null) return ts;
+    }
+  }
+
+  // 2. European numeric day-first (`DD.MM.YYYY`, `DD. MM. YYYY [v] HH:MM`).
+  const euMatch = EU_NUMERIC_DATE_RE.exec(cleaned);
+  if (euMatch) {
+    const day = Number(euMatch[1]);
+    const month = Number(euMatch[2]);
+    const year = Number(euMatch[3]);
+    const hour = euMatch[4] ? Number(euMatch[4]) : 0;
+    const minute = euMatch[5] ? Number(euMatch[5]) : 0;
+    const second = euMatch[6] ? Number(euMatch[6]) : 0;
+    return buildValidUtcMs(year, month, day, hour, minute, second);
+  }
+
+  // 3. Czech month name (`18. listopadu 2024 v 9:41`).
+  const czMatch = CZECH_MONTH_DATE_RE.exec(cleaned);
+  if (czMatch) {
+    const day = Number(czMatch[1]);
+    const month = CZECH_MONTHS[czMatch[2].toLowerCase()];
+    const year = Number(czMatch[3]);
+    if (month !== undefined) {
+      const hour = czMatch[4] ? Number(czMatch[4]) : 0;
+      const minute = czMatch[5] ? Number(czMatch[5]) : 0;
+      const second = czMatch[6] ? Number(czMatch[6]) : 0;
+      return buildValidUtcMs(year, month, day, hour, minute, second);
+    }
+  }
+
+  // 4a. English month-first (`On Monday, November 18th, 2024 at 09:41 AM`).
+  const enMf = EN_MONTH_FIRST_RE.exec(cleaned);
+  if (enMf) {
+    const month = EN_MONTHS[enMf[1].toLowerCase()];
+    const day = Number(enMf[2]);
+    const year = Number(enMf[3]);
+    if (month !== undefined) {
+      const hour = enMf[4] ? to24Hour(Number(enMf[4]), enMf[7]) : 0;
+      const minute = enMf[5] ? Number(enMf[5]) : 0;
+      const second = enMf[6] ? Number(enMf[6]) : 0;
+      if (hour !== null) {
+        return buildValidUtcMs(year, month, day, hour, minute, second);
+      }
+    }
+  }
+
+  // 4b. English day-first (`18 Nov 2024 at 09:41`, `18 November 2024, 9:41 PM`).
+  const enDf = EN_DAY_FIRST_RE.exec(cleaned);
+  if (enDf) {
+    const day = Number(enDf[1]);
+    const month = EN_MONTHS[enDf[2].toLowerCase()];
+    const year = Number(enDf[3]);
+    if (month !== undefined) {
+      const hour = enDf[4] ? to24Hour(Number(enDf[4]), enDf[7]) : 0;
+      const minute = enDf[5] ? Number(enDf[5]) : 0;
+      const second = enDf[6] ? Number(enDf[6]) : 0;
+      if (hour !== null) {
+        return buildValidUtcMs(year, month, day, hour, minute, second);
+      }
+    }
+  }
+
+  // 5. RFC 2822 fallback (`Mon, 18 Nov 2024 09:41:00 +0100`).
+  const rfcCandidate = cleaned.replace(/[ \t]*\([^()]*\)[ \t]*$/, "").trim();
+  const rfcMatch =
+    /^(?:[a-z]{3},[ \t]+)?(\d{1,2})[ \t]+([a-z]{3})[ \t]+(\d{4})[ \t]+(\d{1,2}):(\d{2})(?::(\d{2}))?[ \t]+(?:UTC|GMT|UT|Z|[+-]\d{4})$/i.exec(
+      rfcCandidate,
+    );
+  if (rfcMatch) {
+    const day = Number(rfcMatch[1]);
+    const month = EN_MONTHS[rfcMatch[2].toLowerCase()];
+    const year = Number(rfcMatch[3]);
+    if (month !== undefined && buildValidUtcMs(year, month, day) !== null) {
+      const ts = Date.parse(rfcCandidate);
+      if (Number.isFinite(ts)) return ts;
+    }
+  }
+
+  return null;
+}
+
+function findForwardedDateInText(
+  content: string,
+  referenceCreatedAtMs: number,
+): string | null {
+  const afterMarker = findForwardHeaderWindow(content);
+  if (!afterMarker) return null;
+  const dateMatch = DATE_LINE_RE.exec(afterMarker);
+  if (!dateMatch) return null;
+
+  const ts = parseForwardedDateCandidate(dateMatch[1]);
+  if (ts === null) return null;
+
+  const maxAllowed = referenceCreatedAtMs + LIMITS.FORWARDED_DATE_FUTURE_SKEW_MS;
+  const minAllowed = Date.UTC(LIMITS.MIN_FORWARDED_DATE_YEAR, 0, 1);
+  if (ts < minAllowed || ts > maxAllowed) {
+    return null;
+  }
+  return new Date(ts).toISOString();
+}
+
+/**
+ * Best-effort extraction of the original email date (`Date:`, `Sent:`, `Datum:`,
+ * `Odesláno:`) inside a forwarded header block. Never throws and never rejects
+ * ingest on unparseable or out-of-range dates.
+ */
+export function extractForwardedDate(
+  text: string | null | undefined,
+  html: string | null | undefined,
+  referenceCreatedAtMs: number = Date.now(),
+): string | null {
+  if (text) {
+    const fromText = findForwardedDateInText(
+      text.slice(0, TEXT_SCAN_CHARS),
+      referenceCreatedAtMs,
+    );
+    if (fromText !== null) return fromText;
+  }
+  if (html) {
+    return findForwardedDateInText(stripHtmlPrefix(html), referenceCreatedAtMs);
   }
   return null;
 }

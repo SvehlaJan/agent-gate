@@ -1,10 +1,12 @@
 import { describe, expect, it } from "vitest";
 import { routeRecipient } from "../src/ingest/route";
 import {
+  extractForwardedDate,
   extractForwardedFrom,
   isInlineTextAttachment,
   sanitizeAttachmentFilename,
   shouldKeepAttachment,
+  stripHtmlToText,
 } from "../src/ingest/forward";
 import { LIMITS } from "../src/config";
 
@@ -489,5 +491,144 @@ describe("sanitizeAttachmentFilename", () => {
     expect(sanitizeAttachmentFilename("   ", 4)).toBe("attachment-4.bin");
     expect(sanitizeAttachmentFilename("...///...", 5)).toBe("attachment-5.bin");
     expect(sanitizeAttachmentFilename("\r\n\x00", 6)).toBe("attachment-6.bin");
+  });
+});
+
+describe("extractForwardedDate & Czech forward markers", () => {
+  const refNow = Date.UTC(2026, 11, 25, 12, 0, 0);
+
+  it("extracts Czech forward marker, Od:, and Datum:/Odesláno:", () => {
+    const czText = [
+      "---------- Přeposlaná zpráva ---------",
+      "Od: Obchod <info@eshop.example>",
+      "Datum: po 18. 11. 2024 v 9:41",
+      "Předmět: Faktura #123",
+    ].join("\n");
+    expect(extractForwardedFrom(czText, null)).toBe("Obchod <info@eshop.example>");
+    expect(extractForwardedDate(czText, null, refNow)).toBe(
+      "2024-11-18T09:41:00.000Z",
+    );
+
+    const czMonth = [
+      "-----Původní zpráva-----",
+      "Od: Banka <noreply@bank.example>",
+      "Odesláno: 18. listopadu 2024 v 14:05",
+    ].join("\n");
+    expect(extractForwardedDate(czMonth, null, refNow)).toBe(
+      "2024-11-18T14:05:00.000Z",
+    );
+  });
+
+  it("parses RFC 2822, ISO, space-ISO, Proton English, Gmail narrow space, and EU dates", () => {
+    expect(
+      extractForwardedDate(
+        "------- Forwarded Message -------\nDate: Mon, 18 Nov 2024 09:41:00 +0100",
+        null,
+        refNow,
+      ),
+    ).toBe("2024-11-18T08:41:00.000Z");
+
+    expect(
+      extractForwardedDate(
+        "------- Forwarded Message -------\nDate: 2024-11-18T09:41:00Z",
+        null,
+        refNow,
+      ),
+    ).toBe("2024-11-18T09:41:00.000Z");
+
+    expect(
+      extractForwardedDate(
+        "------- Forwarded Message -------\nDate: 2024-11-18 09:41:00",
+        null,
+        refNow,
+      ),
+    ).toBe("2024-11-18T09:41:00.000Z");
+
+    expect(
+      extractForwardedDate(
+        "------- Forwarded Message -------\nDate: On Monday, November 18th, 2024 at 09:41",
+        null,
+        refNow,
+      ),
+    ).toBe("2024-11-18T09:41:00.000Z");
+
+    // Gmail ICU narrow no-break space \u202f before PM
+    expect(
+      extractForwardedDate(
+        "---------- Forwarded message ---------\nDate: Mon, Nov 18, 2024 at 9:41\u202fPM",
+        null,
+        refNow,
+      ),
+    ).toBe("2024-11-18T21:41:00.000Z");
+
+    // Day-first English month
+    expect(
+      extractForwardedDate(
+        "---------- Forwarded message ---------\nDate: 18 Nov 2024 at 09:41",
+        null,
+        refNow,
+      ),
+    ).toBe("2024-11-18T09:41:00.000Z");
+
+    // European day-only DD.MM.YYYY
+    expect(
+      extractForwardedDate(
+        "-----Original Message-----\nSent: 04.09.2023",
+        null,
+        refNow,
+      ),
+    ).toBe("2023-09-04T00:00:00.000Z");
+  });
+
+  it("handles headers longer than 512 chars after marker and HTML fallback", () => {
+    const padding = `To: ${"a@example.com, ".repeat(45)}\n`;
+    const text = `---------- Forwarded message ---------\nFrom: Acme <a@acme.example>\n${padding}Date: 2023-05-10\n`;
+    expect(extractForwardedDate(text, null, refNow)).toBe(
+      "2023-05-10T00:00:00.000Z",
+    );
+
+    const html =
+      "<div>---------- Forwarded message ---------</div><div>Date: 12. 06. 2024 08:30</div>";
+    expect(extractForwardedDate(null, html, refNow)).toBe(
+      "2024-06-12T08:30:00.000Z",
+    );
+  });
+
+  it("rejects ambiguous slash dates, invalid calendar dates, < 1990, and > 48h future", () => {
+    expect(
+      extractForwardedDate(
+        "---------- Forwarded message ---------\nDate: 03/04/2024",
+        null,
+        refNow,
+      ),
+    ).toBeNull();
+    expect(
+      extractForwardedDate(
+        "---------- Forwarded message ---------\nDate: 31.02.2024",
+        null,
+        refNow,
+      ),
+    ).toBeNull();
+    expect(
+      extractForwardedDate(
+        "---------- Forwarded message ---------\nDate: 1989-12-31",
+        null,
+        refNow,
+      ),
+    ).toBeNull();
+    expect(
+      extractForwardedDate(
+        "---------- Forwarded message ---------\nDate: 2026-12-30T00:00:00Z",
+        null,
+        refNow,
+      ),
+    ).toBeNull();
+  });
+
+  it("stripHtmlToText removes scripts/styles/comments linearly and respects maxChars", () => {
+    const html =
+      "<style>body{color:red}</style><script>alert(1)</script><!-- secret --><div>Hello &amp; <b>world</b></div><p>Line 2</p>";
+    expect(stripHtmlToText(html, 100)).toBe("Hello & world\n\nLine 2");
+    expect(stripHtmlToText(`<p>${"x".repeat(500)}</p>`, 50).length).toBe(50);
   });
 });

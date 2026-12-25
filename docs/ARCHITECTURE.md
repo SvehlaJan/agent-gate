@@ -79,13 +79,14 @@ Platform: Cloudflare Workers **Paid** plan, one SQLite Durable Object, Cloudflar
 
 - **Tags:** taken from the recipient local part: split on `+`, the first part is the collection and the rest are tags. Each tag is lowercase and matches `^[a-z0-9-]{1,32}$`; at most 5 per item, duplicates removed. An invalid tag rejects the message. Tags are stored in plaintext (treat tag names as broad non-sensitive buckets such as `tax`, `finance`, `medical`, `jobs`). Filtering is **any-of**.
 - **Verified live ([ingest spike](../spikes/email-auth/README.md)):** `spike+tax+invoice@` reaches the rule for `spike@`, and the full recipient (including `+…`) is passed to the Worker.
-- **Forwarded sender extraction (`forwarded_from`):** because accepted mail is forwarded by the owner, RFC 5322 `From:` is always an `ALLOWED_SENDERS` address. At ingest, a best-effort parser (~25 lines) scans the top ~1 KB of `text` after standard forward markers (`Forwarded message`, `Original Message`, case-insensitive) for the original `From:` line; if not found and `html` is non-empty, it falls back to scanning the tag-stripped top ~2 KB of `html`, storing the result as `forwarded_from` (or `null` if not found).
+- **Forwarded sender & date extraction (`forwarded_from`, `forwarded_date`):** because accepted mail is forwarded by the owner, RFC 5322 `From:` is always an `ALLOWED_SENDERS` address. At ingest, a best-effort linear parser scans the top `2048` chars of `text` (else the tag-stripped top `2048` chars of the first `16 KB` of `html`) with a `1024`-char window after English/Czech forward markers (`Forwarded message`, `Original message`, `Přeposlaná zpráva`, `Původní zpráva`) for `From:`/`Od:` (`forwarded_from`) and `Date:`/`Sent:`/`Datum:`/`Odesláno:` (`forwarded_date`, ISO-8601 UTC; ambiguous slash dates rejected, out-of-range dates fall back to `null` without rejecting ingest).
 - **Attachment selection:** keep all real attachments (`disposition === "attachment"`, plus any `application/pdf`, `text/calendar`, `message/rfc822`, or parts without a `contentId`). Drop small `disposition === "inline"` images with a `contentId` (`size < 50 KB`) so email signature logos and tracking pixels do not clutter blob storage or MCP responses. Forwarded `.eml` (`message/rfc822`) attachments are stored as normal downloadable attachments.
 - **Item Content** (the sealed body, identical shape for both collections):
   ```json
   {
     "headers": { "from": "…", "to": "…", "subject": "…", "date": "ISO-8601", "message_id": "<…>" },
     "forwarded_from": "Acme Corp <billing@acme.example> or null",
+    "forwarded_date": "2024-11-18T09:41:00.000Z or null",
     "text": "text/plain body or null",
     "html": "text/html body or null",
     "attachments": [
@@ -100,7 +101,7 @@ Platform: Cloudflare Workers **Paid** plan, one SQLite Durable Object, Cloudflar
     ]
   }
   ```
-- **Item Metadata** (inbox only, plaintext): `{ from, forwarded_from, subject, date, attachments: [{ index, filename, content_type, size }] }`.
+- **Item Metadata** (inbox only, plaintext): `{ from, forwarded_from, forwarded_date?, subject, date, attachments: [{ index, filename, content_type, size }] }`.
 - **Item Summary** (vault only, sealed separately in `items.summary_json` so the approve page can list items without touching `item_bodies`): the same shape as Item Metadata.
 - **Attachment delivery split:** text attachments (`text/calendar`, `text/plain`, `text/csv`, `application/json`, `text/xml`, or `.ics`/`.txt`/`.csv`/`.json` UTF-8) `≤ 128 KB` each are transparently fetched and decrypted from `BlobStore` in the stateless Worker on read and returned inline (`inline_attachments`), up to a total inline budget of **`512 KB` per read/release response**. Binary attachments (`.pdf`, images, `.eml`, etc.), text attachments `> 128 KB`, and any inline-eligible attachment that would exceed the `512 KB` response budget are returned in `downloadable_attachments` with a strictly single-use `download_url` (`GET /d/:token`, 3-min TTL) ([ADR-0013](./adr/0013-r2-sealed-attachments-and-capability-urls.md)).
 
@@ -189,7 +190,7 @@ The browser decrypts each vault Item Key with the unwrapped private key (`RSA-OA
 
 ### 5.5 Blob Storage Abstraction (`src/blobs.ts`)
 
-All attachment storage goes through a thin, backend-agnostic `BlobStore` interface (`put(key, bytes)`, `get(key)`, `delete(key)`). MVP ships `R2BlobStore` backed by Cloudflare R2's native Worker binding (`env.BLOBS`, EU jurisdiction), keeping zero storage credentials and zero extra npm dependencies while allowing a configurable S3/Backblaze B2 adapter to be plugged in later without changing ingest, download, or delete logic ([ADR-0013](./adr/0013-r2-sealed-attachments-and-capability-urls.md)).
+All attachment storage goes through a thin, backend-agnostic `BlobStore` interface (`put(key, bytes)`, `get(key)`, `delete(key)`, `deleteMany(keys)`). MVP ships `R2BlobStore` backed by Cloudflare R2's native Worker binding (`env.BLOBS`, EU jurisdiction), deleting up to 1,000 keys per native `R2Bucket.delete(keys)` subrequest while keeping zero storage credentials and zero extra npm dependencies so a configurable S3/Backblaze B2 adapter can be plugged in later without changing ingest, download, or delete logic ([ADR-0013](./adr/0013-r2-sealed-attachments-and-capability-urls.md)).
 
 ---
 
@@ -278,7 +279,7 @@ CREATE TABLE IF NOT EXISTS config (
 | Tool | Annotations | Input | Output |
 |---|---|---|---|
 | `tags_list` | `readOnlyHint: true` | `{}` | `{ inbox: { total, tags: { "<tag>": count } }, vault: { total, tags: { "<tag>": count } } }` |
-| `inbox_list` | `readOnlyHint: true` | `{ tags?: string[], from?: string, q?: string, since?: ISO-8601, until?: ISO-8601, has_attachments?: boolean, after?: id, before?: id, limit?: 1..100 = 20 }` | `{ items: [{ id, created_at, tags, metadata }], next_before: id \| null }` (newest first; `from` matches `forwarded_from` / `from` case-insensitively; `q` matches `subject` + attachment filenames case-insensitively; `since`/`until` filter `created_at` with strict ISO-8601 validation) |
+| `inbox_list` | `readOnlyHint: true` | `{ tags?: string[], from?: string, q?: string, since?: ISO-8601, until?: ISO-8601, has_attachments?: boolean, after?: id, before?: id, limit?: 1..100 = 20 }` | `{ items: [{ id, created_at, tags, metadata }], next_before: id \| null }` (newest first; `from` matches `forwarded_from` / `from` case-insensitively; `q` matches `subject` + attachment filenames case-insensitively; `since`/`until` filter effective original date `forwarded_date ?? created_at` with strict ISO-8601 validation) |
 | `inbox_read` | `readOnlyHint: true` | `{ ids: string[1..20], include_html?: boolean = false }` | `{ items: [{ id, created_at, tags, content, has_html }], missing: string[], truncated: string[] }` (SQL scoped strictly to `collection = 'inbox'`; `html` omitted only when `text` has ≥ 200 trimmed chars and `include_html` is false, auto-included on empty/stub text; `has_html: true` when `html` was omitted; total text response capped at 2 MB; returns `inline_attachments` ≤ 512 KB total + single-use `downloadable_attachments`) |
 | `vault_request` | `readOnlyHint: false, openWorldHint: true` | `{ reason: string 1..500, tags?: string[0..5], include_html?: boolean = false, wait_seconds?: 0..45 = 30 }` | waits ≤ `wait_seconds`, then `{ status: 'approved', items: [...] }` (same item shape and HTML-stub auto-include as `inbox_read`) \| `{ status: 'denied' }` \| `{ status: 'pending', request_id, expires_in_seconds, next_action }` |
 | `vault_result` | `readOnlyHint: true` | `{ request_id, include_html?: boolean, wait_seconds?: 0..45 = 30 }` | same statuses plus `'expired'` / `'not_found'`. Returns `not_found` if `agent_id` differs. 30 s hard redelivery grace after first delivery (honors `include_html` during grace) |
@@ -356,12 +357,16 @@ The UI is vanilla HTML/CSS/JS served directly from the Worker via imported TypeS
 | `GET /api/items/:id/body` | session | Vault item's `{ wrappedKey, body }` envelope part for previews; rejects non-`vault` items with `404` |
 | `POST /api/approve/:requestId` | session | `{ decision: 'approve', items: [{ id, itemKey }] }` or `{ decision: 'deny' }` (§8) |
 | `GET /items` | — | Static shell of the Items page |
-| `GET /api/items?collection=&tag=&before=&limit=` | session | Inbox items with metadata; vault items with `wrappedKey` + `summary` (decrypted in the browser using `wrapped_private_key_json` from `/api/auth/verify`) |
-| `DELETE /api/items/:id` | session | Delete attachment blobs first via `BlobStore`, then delete `item_bodies` + `items` atomically |
+| `GET /api/items?collection=&tag=&before=&limit=` | session | Inbox items with metadata; vault items with `wrappedKey` + `summary` (decrypted in browser); plus `tagsSummary` counts |
+| `GET /api/items/:id/inbox-body` | session | Inbox-only preview (`404` on vault), overlaying `metadata_json.forwarded_date` with `64 KB` tag-stripped fallback for HTML-only emails |
+| `PATCH /api/items/:id` | session | Update tags and/or original date override without touching `item_bodies` (`inbox`: plaintext `forwarded_date`; `vault`: rejects plaintext date, accepts fresh-IV re-sealed `summary` `16..32768 B` preserving `wrappedKey`) |
+| `POST /api/items/bulk-tags` | session | Atomic add/remove tags on `1..100` items (enforces 5-tag cap, rejects overlap, returns `tagsSummary`) |
+| `POST /api/items/bulk-delete` | session | Delete blobs first via `BlobStore.deleteMany` (`200`-blob safety cap returning `deferredIds`), then SQLite + RAM purge |
+| `DELETE /api/items/:id` | session | Delete attachment blobs first via `BlobStore.deleteMany`, then delete `item_bodies` + `items` atomically and purge live RAM releases/tokens; returns `tagsSummary` |
 | `PUT /api/agents-enabled` | session | `{ enabled: boolean }`, the Kill Switch (when `false`, wipes RAM releases/download tokens and wakes waiters with `403`) |
 | `GET /d/:token` | capability token | Single-use binary/large/overflow attachment download (3-min TTL); streams decrypted bytes from `BlobStore` (`Content-Disposition: attachment` sanitized filename, `CSP: default-src 'none'; sandbox`) |
 
-The Items page offers one flat, filterable list (collection, tag) with Delete per row, plus the Kill Switch toggle. Unlock works the same as on the approve page.
+The Items page uses **Option A: Raycast Split Inspector** ([design](./designs/items-triage-and-retention.md)) — top command bar (`/` search, collection switch, UTC year filter, sort toggle, chunked `Load all`, `Lock`), hybrid scrollable tag-facet strip, `54% / 46%` master-detail split (`34px` rows with `3px` amber left rail + `🔒` for `vault`, debounced sticky Inspector with safe HTML-only text fallback, mobile Back-button Inspector), persistent bottom action bar (Kill Switch dot + contextual bulk toolbar + keyboard shortcut hints), and centered Quick-Edit modal (`E`). Unlock works the same as on the approve page.
 
 ---
 
@@ -384,12 +389,12 @@ The Items page offers one flat, filterable list (collection, tag) with Delete pe
   - `traceId` (8 random hex chars per invocation/request; also returned in HTTP/MCP error JSON so client failures correlate directly to Cloudflare log lines);
   - `event`, `outcome`, `errorCode` (granular machine-readable subcode, e.g. `non_trace_before_ar`, `to_mismatch`, `duplicate_message_id`, `oversize_raw_email`, `oversize_attachment`, `blob_put_failed`, `jwk_bad_modulus`), `agentId`, `toolName`, `itemId`, `requestId`, `collection`;
   - `headerNames` (lowercase `[a-z0-9-]` header *names* only, capped to 20, **never values** — logged only on header-position ingest rejections such as `non_trace_before_ar` / `missing_ar` / `missing_arc` so Cloudflare edge header changes are immediately diagnosable);
-  - counts (`itemCount`, `tagCount`, `attachmentCount`, …), byte sizes (`rawSize`, `contentBytes`, `attachmentBytes`), timings (`parseMs`, `blobMs`, `durationMs`), HTTP `status`;
+  - counts (`itemCount`, `tagCount`, `attachmentCount`, `updatedCount`, `skippedCount`, `failedCount`, …), byte sizes (`rawSize`, `contentBytes`, `attachmentBytes`), timings (`parseMs`, `blobMs`, `durationMs`), HTTP `status`;
   - `ipTag = HMAC-SHA256(SESSION_SECRET, "ip:" + normalizedCfConnectingIp)[:8 hex]`.
 - **Never logged:** bodies, subjects, addresses, `forwarded_from`, filenames, tags' values, reasons, tokens, download tokens, `SETUP_TOKEN`, passphrases, keys, Item Keys, session tokens, storage secrets, Telegram secrets, raw IPs, header values.
 - **Wrangler:** `[observability] enabled = true` with **`[observability.logs] invocation_logs = false`**, so Cloudflare doesn't record per-request metadata (client IP, URL) outside the allowlist.
 - **Troubleshooting boundary:** the Agent Host holds no Cloudflare credentials (not even read-only observability tokens). Because logs are strictly allowlisted with zero PII or secrets, production log lines can be copied safely from Cloudflare Logs (or `wrangler tail` on the Operator Machine) for debugging.
-- **Events:** `email.ingest`, `mcp.call`, `attachment.download`, `access.created`, `access.decision`, `access.released`, `access.expired`, `access.aborted_wait`, `auth.verify`, `setup.complete`, `items.delete`, `agents.toggle`, `notify.telegram`, `http.error`.
+- **Events:** `email.ingest`, `mcp.call`, `attachment.download`, `access.created`, `access.decision`, `access.released`, `access.expired`, `access.aborted_wait`, `auth.verify`, `setup.complete`, `items.update`, `items.bulk_tags`, `items.bulk_delete`, `items.delete`, `agents.toggle`, `notify.telegram`, `http.error`.
 
 ---
 
@@ -437,6 +442,7 @@ Wrangler: `compatibility_date >= "2026-11-28"`, `workers_dev = false`, `preview_
 | Request TTL / release TTL / redelivery grace / long-poll | 15 min / 5 min / 30 s hard grace / 30 s default (max 45 s) |
 | Single-use capability download URL (`/d/:token`) | 3 min TTL, strictly single-use |
 | Approve list / release size | 200 items per page (`before` cursor); ≤ 50 items and ≤ 2 MB text bodies released |
+| Bulk triage / summary re-seal | `bulk-tags` ≤ 100 IDs; `bulk-delete` ≤ 25 IDs / 200 blobs per call (`deferredIds`); vault `summary.ct` ≤ 32 KB; HTML preview strip ≤ 64 KB |
 | `inbox_list` / `inbox_read` | ≤ 100 per page / ≤ 20 IDs and ≤ 2 MB total text response |
 | Session | 10 min |
 | Auth failures | 10 per 5 min per `CF-Connecting-IP` IPv4 or expanded IPv6 `/64` (max 1,000 buckets, expired-then-LRU) |

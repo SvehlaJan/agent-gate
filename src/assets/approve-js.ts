@@ -136,8 +136,14 @@ export const APPROVE_JS = `(function () {
   function renderPreviewHost(item, previewHost) {
     clearChildren(previewHost);
     var data = item.previewData;
+    if (data.textSource === "html_stripped") {
+      var note = document.createElement("div");
+      note.className = "muted";
+      note.textContent = "Preview extracted from HTML (plain text only)";
+      previewHost.appendChild(note);
+    }
     var textNode = document.createElement("div");
-    textNode.textContent = data.text || "(No plain-text body; HTML-only email)";
+    textNode.textContent = data.text || "(Empty message body)";
     previewHost.appendChild(textNode);
 
     if (Array.isArray(data.attachments) && data.attachments.length > 0) {
@@ -195,9 +201,18 @@ export const APPROVE_JS = `(function () {
         itemKeys.set(item.id, keyRaw);
       }
       var content = await cryptoApi.decryptVaultBody(keyRaw, item.id, data.body);
+      var rawText = content.text || "";
+      var rawHtml = content.html || "";
+      var previewText = rawText;
+      var textSource = "plain";
+      if (rawText.trim().length < 200 && rawHtml.trim().length > 0) {
+        previewText = cryptoApi.stripHtmlToText(rawHtml, 65536);
+        textSource = "html_stripped";
+      }
 
       item.previewData = {
-        text: content.text || null,
+        text: previewText || null,
+        textSource: textSource,
         attachments: Array.isArray(content.attachments) ? content.attachments : []
       };
       item.previewOpen = true;

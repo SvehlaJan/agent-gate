@@ -26,6 +26,9 @@ const ALLOWED_LOG_KEYS = new Set([
   "inlineCount",
   "downloadableCount",
   "deletedCount",
+  "failedCount",
+  "updatedCount",
+  "skippedCount",
   "failureCount",
   // Byte sizes
   "rawSize",

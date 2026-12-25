@@ -313,4 +313,19 @@ describe("R2BlobStore", () => {
       store.delete(`inbox/${generateUuidV7()}/999`),
     ).resolves.toBeUndefined();
   });
+
+  it("deletes multiple keys with deleteMany and tolerates empty lists", async () => {
+    const store: BlobStore = new R2BlobStore((env as unknown as Env).BLOBS);
+    await expect(store.deleteMany([])).resolves.toBeUndefined();
+
+    const baseId = generateUuidV7();
+    const k0 = `inbox/${baseId}/0`;
+    const k1 = `inbox/${baseId}/1`;
+    await store.put(k0, new Uint8Array([1, 2, 3]));
+    await store.put(k1, new Uint8Array([4, 5, 6]));
+
+    await store.deleteMany([k0, k1, `inbox/${baseId}/missing`]);
+    expect(await store.get(k0)).toBeNull();
+    expect(await store.get(k1)).toBeNull();
+  });
 });

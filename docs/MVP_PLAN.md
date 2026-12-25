@@ -8,6 +8,7 @@ Build the thinnest end-to-end path first, deploy it, use it, and harden where re
 | **Phase 1** | Walking skeleton (`inbox` + R2 attachments + MCP + `/d/:token`) | Real newsletter, `.ics`, PDF & 8–10 MB benchmark read by agents | ✅ Done (2026-12-23) |
 | **Phase 2** | Zero-knowledge `vault` (`/setup`, `/approve/:id`, Telegram, long-poll) | Phone unlock → pick PDF invoice → agent downloads once; 4-min keepalive check | ✅ Done (2026-12-24) |
 | **Phase 3** | Operations (`/items`, Kill Switch, throttled error alerts) | Delete-order verified; Kill Switch wakes waits & revokes live URLs | ✅ Done (2026-12-24) |
+| **Phase 4** | Triage, `forwarded_date`, bulk APIs & Option A Raycast Split Inspector UI | Forwarded dates overlaid, `bulk-delete` safe, Split Inspector + keyboard triage verified | ✅ Implemented (2026-12-25) |
 
 ---
 
