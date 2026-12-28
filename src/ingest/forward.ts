@@ -2,7 +2,7 @@ import { LIMITS } from "../config";
 import { parseStrictIso8601 } from "../date";
 
 const TEXT_SCAN_CHARS = 2048;
-const HTML_RAW_PREFIX_CHARS = 16 * 1024;
+const HTML_RAW_PREFIX_CHARS = 64 * 1024;
 const HTML_TEXT_SCAN_CHARS = 2048;
 const FORWARD_HEADER_WINDOW_CHARS = 1024;
 const MAX_FORWARDED_FROM_CHARS = 500;
@@ -10,16 +10,16 @@ const MAX_FORWARDED_DATE_CHARS = 128;
 const MAX_EXTENSION_CHARS = 16;
 
 const FORWARD_MARKER_RE =
-  /(?:forwarded message|original message|přeposlaná zpráva|původní zpráva|začátek přeposlané zprávy)/i;
-const FROM_LINE_RE = /^[ \t]*(?:from|od):[ \t]*(.+)$/im;
-const DATE_LINE_RE = /^[ \t]*(?:date|sent|datum|odesláno):[ \t]*(.+)$/im;
+  /(?:forwarded message|original message|přeposlaná zpráva|původní zpráva|začátek přepos[ií]?lané zprávy)/i;
+const FROM_LINE_RE = /^[ \t>]*(?:from|od|odesílatel):[ \t]*(.+)$/im;
+const DATE_LINE_RE = /^[ \t>]*(?:date|sent|datum|odesláno):[ \t]*(.+)$/im;
 const AMBIGUOUS_SLASH_DATE_RE = /^\d{1,2}\/\d{1,2}\/\d{4}\b/;
 const SPACE_ISO_RE =
   /^(\d{4})-(\d{2})-(\d{2})[ \t]+(\d{1,2}):(\d{2})(?::(\d{2}))?(?:[ \t]*(Z|[+-]\d{2}:?\d{2}))?$/i;
 const EU_NUMERIC_DATE_RE =
-  /^(?:(?:po|út|st|čt|pá|so|ne|mon|tue|wed|thu|fri|sat|sun|monday|tuesday|wednesday|thursday|friday|saturday|sunday|pondělí|úterý|středa|čtvrtek|pátek|sobota|neděle)\.?,?[ \t]+)?(\d{1,2})\.[ \t]*(\d{1,2})\.[ \t]*(\d{4})(?:(?:[ \t]+v|,?[ \t]+at|,)?[ \t]+(\d{1,2}):(\d{2})(?::(\d{2}))?)?$/i;
+  /^(?:(?:po|út|st|čt|pá|so|ne|mon|tue|wed|thu|fri|sat|sun|monday|tuesday|wednesday|thursday|friday|saturday|sunday|pondělí|úterý|středa|čtvrtek|pátek|sobota|neděle)\.?,?[ \t]+)?(\d{1,2})\.[ \t]*(\d{1,2})\.[ \t]*(\d{4})(?:(?:[ \t]+ve?|,?[ \t]+at|,)?[ \t]+(\d{1,2}):(\d{2})(?::(\d{2}))?)?$/i;
 const CZECH_MONTH_DATE_RE =
-  /^(?:(?:po|út|st|čt|pá|so|ne|pondělí|úterý|středa|čtvrtek|pátek|sobota|neděle)\.?,?[ \t]+)?(\d{1,2})\.[ \t]*([a-záčďéěíňóřšťúůýž]+)[ \t]+(\d{4})(?:(?:[ \t]+v|,)?[ \t]+(\d{1,2}):(\d{2})(?::(\d{2}))?)?$/i;
+  /^(?:(?:po|út|st|čt|pá|so|ne|pondělí|úterý|středa|čtvrtek|pátek|sobota|neděle)\.?,?[ \t]+)?(\d{1,2})\.[ \t]*([a-záčďéěíňóřšťúůýž]+)[ \t]+(\d{4})(?:(?:[ \t]+ve?|,)?[ \t]+(\d{1,2}):(\d{2})(?::(\d{2}))?)?$/i;
 const EN_MONTH_FIRST_RE =
   /^(?:on[ \t]+)?(?:(?:mon|tue|wed|thu|fri|sat|sun|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\.?,?[ \t]+)?([a-z]+)[ \t]+(\d{1,2})(?:st|nd|rd|th)?,?[ \t]+(\d{4})(?:(?:,?[ \t]+at|,)?[ \t]+(\d{1,2}):(\d{2})(?::(\d{2}))?(?:[ \t]*(am|pm))?)?$/i;
 const EN_DAY_FIRST_RE =
@@ -294,6 +294,70 @@ function buildValidUtcMs(
   return ts;
 }
 
+const TRAILING_NUMERIC_TZ_RE =
+  /[ \t]+(?:(?:GMT|UTC)[ \t]*)?([+-])(\d{1,2})(?::?(\d{2}))?$/i;
+const TRAILING_ABBR_TZ_RE = /[ \t]+(Z|[A-ZČ]{2,5})$/;
+const FIXED_TZ_OFFSETS: Readonly<Record<string, number>> = Object.freeze({
+  Z: 0,
+  UTC: 0,
+  GMT: 0,
+  UT: 0,
+  WET: 0,
+  CET: 60,
+  SEČ: 60,
+  WEST: 60,
+  CEST: 120,
+  SELČ: 120,
+  EET: 120,
+  EEST: 180,
+});
+
+function extractTrailingTimezone(input: string): {
+  body: string;
+  offsetMinutes: number | null;
+} {
+  const numMatch = TRAILING_NUMERIC_TZ_RE.exec(input);
+  if (numMatch) {
+    const sign = numMatch[1] === "-" ? -1 : 1;
+    const hours = Number(numMatch[2]);
+    const mins = numMatch[3] ? Number(numMatch[3]) : 0;
+    const total = hours * 60 + mins;
+    if (hours <= 14 && mins <= 59 && total <= 14 * 60) {
+      return {
+        body: input.slice(0, numMatch.index).trimEnd(),
+        offsetMinutes: sign * total,
+      };
+    }
+  }
+
+  const abbrMatch = TRAILING_ABBR_TZ_RE.exec(input);
+  if (abbrMatch) {
+    const token = abbrMatch[1];
+    if (token !== "AM" && token !== "PM") {
+      const offsetMinutes = Object.prototype.hasOwnProperty.call(
+        FIXED_TZ_OFFSETS,
+        token,
+      )
+        ? FIXED_TZ_OFFSETS[token]
+        : null;
+      return {
+        body: input.slice(0, abbrMatch.index).trimEnd(),
+        offsetMinutes,
+      };
+    }
+  }
+
+  return { body: input, offsetMinutes: null };
+}
+
+function applyTzOffset(
+  utcMs: number | null,
+  offsetMinutes: number | null,
+): number | null {
+  if (utcMs === null) return null;
+  return offsetMinutes !== null ? utcMs - offsetMinutes * 60_000 : utcMs;
+}
+
 function to24Hour(hourRaw: number, ampm?: string): number | null {
   if (!ampm) return hourRaw >= 0 && hourRaw <= 23 ? hourRaw : null;
   if (hourRaw < 1 || hourRaw > 12) return null;
@@ -349,60 +413,78 @@ function parseForwardedDateCandidate(rawLine: string): number | null {
     }
   }
 
-  // 2. European numeric day-first (`DD.MM.YYYY`, `DD. MM. YYYY [v] HH:MM`).
-  const euMatch = EU_NUMERIC_DATE_RE.exec(cleaned);
+  const { body: dateBody, offsetMinutes } = extractTrailingTimezone(cleaned);
+
+  // 2. European numeric day-first (`DD.MM.YYYY`, `DD. MM. YYYY [v|ve] HH:MM [TZ]`).
+  const euMatch = EU_NUMERIC_DATE_RE.exec(dateBody);
   if (euMatch) {
     const day = Number(euMatch[1]);
     const month = Number(euMatch[2]);
     const year = Number(euMatch[3]);
-    const hour = euMatch[4] ? Number(euMatch[4]) : 0;
+    const hasTime = euMatch[4] !== undefined;
+    const hour = hasTime ? Number(euMatch[4]) : 0;
     const minute = euMatch[5] ? Number(euMatch[5]) : 0;
     const second = euMatch[6] ? Number(euMatch[6]) : 0;
-    return buildValidUtcMs(year, month, day, hour, minute, second);
+    return applyTzOffset(
+      buildValidUtcMs(year, month, day, hour, minute, second),
+      hasTime ? offsetMinutes : null,
+    );
   }
 
-  // 3. Czech month name (`18. listopadu 2024 v 9:41`).
-  const czMatch = CZECH_MONTH_DATE_RE.exec(cleaned);
+  // 3. Czech month name (`18. listopadu 2024 v 9:41 [SEČ|SELČ]`).
+  const czMatch = CZECH_MONTH_DATE_RE.exec(dateBody);
   if (czMatch) {
     const day = Number(czMatch[1]);
     const month = CZECH_MONTHS[czMatch[2].toLowerCase()];
     const year = Number(czMatch[3]);
     if (month !== undefined) {
-      const hour = czMatch[4] ? Number(czMatch[4]) : 0;
+      const hasTime = czMatch[4] !== undefined;
+      const hour = hasTime ? Number(czMatch[4]) : 0;
       const minute = czMatch[5] ? Number(czMatch[5]) : 0;
       const second = czMatch[6] ? Number(czMatch[6]) : 0;
-      return buildValidUtcMs(year, month, day, hour, minute, second);
+      return applyTzOffset(
+        buildValidUtcMs(year, month, day, hour, minute, second),
+        hasTime ? offsetMinutes : null,
+      );
     }
   }
 
-  // 4a. English month-first (`On Monday, November 18th, 2024 at 09:41 AM`).
-  const enMf = EN_MONTH_FIRST_RE.exec(cleaned);
+  // 4a. English month-first (`On Monday, November 18th, 2024 at 09:41 AM [TZ]`).
+  const enMf = EN_MONTH_FIRST_RE.exec(dateBody);
   if (enMf) {
     const month = EN_MONTHS[enMf[1].toLowerCase()];
     const day = Number(enMf[2]);
     const year = Number(enMf[3]);
     if (month !== undefined) {
-      const hour = enMf[4] ? to24Hour(Number(enMf[4]), enMf[7]) : 0;
+      const hasTime = enMf[4] !== undefined;
+      const hour = hasTime ? to24Hour(Number(enMf[4]), enMf[7]) : 0;
       const minute = enMf[5] ? Number(enMf[5]) : 0;
       const second = enMf[6] ? Number(enMf[6]) : 0;
       if (hour !== null) {
-        return buildValidUtcMs(year, month, day, hour, minute, second);
+        return applyTzOffset(
+          buildValidUtcMs(year, month, day, hour, minute, second),
+          hasTime ? offsetMinutes : null,
+        );
       }
     }
   }
 
-  // 4b. English day-first (`18 Nov 2024 at 09:41`, `18 November 2024, 9:41 PM`).
-  const enDf = EN_DAY_FIRST_RE.exec(cleaned);
+  // 4b. English day-first (`18 Nov 2024 at 09:41 [CET]`, `18 November 2024, 9:41 PM [TZ]`).
+  const enDf = EN_DAY_FIRST_RE.exec(dateBody);
   if (enDf) {
     const day = Number(enDf[1]);
     const month = EN_MONTHS[enDf[2].toLowerCase()];
     const year = Number(enDf[3]);
     if (month !== undefined) {
-      const hour = enDf[4] ? to24Hour(Number(enDf[4]), enDf[7]) : 0;
+      const hasTime = enDf[4] !== undefined;
+      const hour = hasTime ? to24Hour(Number(enDf[4]), enDf[7]) : 0;
       const minute = enDf[5] ? Number(enDf[5]) : 0;
       const second = enDf[6] ? Number(enDf[6]) : 0;
       if (hour !== null) {
-        return buildValidUtcMs(year, month, day, hour, minute, second);
+        return applyTzOffset(
+          buildValidUtcMs(year, month, day, hour, minute, second),
+          hasTime ? offsetMinutes : null,
+        );
       }
     }
   }

@@ -625,6 +625,88 @@ describe("extractForwardedDate & Czech forward markers", () => {
     ).toBeNull();
   });
 
+  it("parses Apple Mail quoted forwards, Czech Apple Mail markers, timezones, and >20KB HTML prefixes", () => {
+    const appleRefNow = Date.UTC(2026, 11, 27, 12, 0, 0);
+
+    const appleText = [
+      "> Begin forwarded message:",
+      ">",
+      '> From: "Shop" <orders@shop.example>',
+      "> Subject: Order #123",
+      ">",
+      "> Date: 23 December 2026 at 16:02:28 CET",
+      "> To: <user@example.test>",
+    ].join("\n");
+    expect(extractForwardedFrom(appleText, null)).toBe(
+      '"Shop" <orders@shop.example>',
+    );
+    expect(extractForwardedDate(appleText, null, appleRefNow)).toBe(
+      "2026-12-23T15:02:28.000Z",
+    );
+
+    const czApple = [
+      "Začátek přeposílané zprávy:",
+      "Odesílatel: Obchod <info@eshop.example>",
+      "Datum: 26. prosince 2026 v 22:15:03 SEČ",
+    ].join("\n");
+    expect(extractForwardedFrom(czApple, null)).toBe(
+      "Obchod <info@eshop.example>",
+    );
+    expect(extractForwardedDate(czApple, null, appleRefNow)).toBe(
+      "2026-12-26T21:15:03.000Z",
+    );
+
+    expect(
+      extractForwardedDate(
+        "Začátek přeposílané zprávy:\nOd: Test <t@example.test>\nDatum: 15. července 2025 ve 12:00 SELČ",
+        null,
+        appleRefNow,
+      ),
+    ).toBe("2025-07-15T10:00:00.000Z");
+
+    expect(
+      extractForwardedDate(
+        "Začátek přeposílané zprávy:\nDatum: 23. 12. 2026 ve 14:30 CET",
+        null,
+        appleRefNow,
+      ),
+    ).toBe("2026-12-23T13:30:00.000Z");
+
+    // English AM/PM + numeric/ambiguous timezone abbreviations
+    expect(
+      extractForwardedDate(
+        "Begin forwarded message:\nDate: December 26, 2026 at 10:15:03 PM GMT+1",
+        null,
+        appleRefNow,
+      ),
+    ).toBe("2026-12-26T21:15:03.000Z");
+
+    expect(
+      extractForwardedDate(
+        "Begin forwarded message:\nDate: December 26, 2026 at 10:15:03 PM PST",
+        null,
+        appleRefNow,
+      ),
+    ).toBe("2026-12-26T22:15:03.000Z");
+
+    expect(
+      extractForwardedDate(
+        "Begin forwarded message:\nDate: 18 Nov 2024 at 9:41 PM",
+        null,
+        appleRefNow,
+      ),
+    ).toBe("2024-11-18T21:41:00.000Z");
+
+    // HTML forward with >20 KB style block before the marker
+    const bigStyle = `<style>${".a{color:red}".repeat(1700)}</style>`;
+    const bigHtml = `<html><head>${bigStyle}</head><body><div>Begin forwarded message:</div><div>From: Store &lt;s@store.example&gt;</div><div>Date: 23 December 2026 at 16:02:28 CET</div></body></html>`;
+    expect(bigStyle.length).toBeGreaterThan(20 * 1024);
+    expect(extractForwardedFrom(null, bigHtml)).toBe("Store <s@store.example>");
+    expect(extractForwardedDate(null, bigHtml, appleRefNow)).toBe(
+      "2026-12-23T15:02:28.000Z",
+    );
+  });
+
   it("stripHtmlToText removes scripts/styles/comments linearly and respects maxChars", () => {
     const html =
       "<style>body{color:red}</style><script>alert(1)</script><!-- secret --><div>Hello &amp; <b>world</b></div><p>Line 2</p>";
