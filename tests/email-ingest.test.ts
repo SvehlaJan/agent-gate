@@ -1762,3 +1762,726 @@ describe("handleEmail (Task 6)", () => {
     expect(mInbox.getRejected()).toBeNull();
   });
 });
+
+describe("Inbound message/rfc822 unwrapping (Thunderbird forwards)", () => {
+  let consoleSpy: ReturnType<typeof vi.spyOn>;
+  let loggedLines: Array<Record<string, unknown>>;
+
+  beforeEach(() => {
+    loggedLines = [];
+    consoleSpy = vi.spyOn(console, "log").mockImplementation((line: unknown) => {
+      if (typeof line === "string") {
+        try {
+          loggedLines.push(JSON.parse(line) as Record<string, unknown>);
+        } catch {
+          // ignore non-json
+        }
+      }
+    });
+  });
+
+  afterEach(() => {
+    consoleSpy.mockRestore();
+    vi.restoreAllMocks();
+  });
+
+  function buildInnerEml(opts: {
+    from?: string;
+    to?: string;
+    subject?: string;
+    date?: string;
+    messageId?: string | null;
+    text?: string;
+    attachments?: Array<{
+      filename: string;
+      contentType: string;
+      disposition?: string;
+      data: Uint8Array;
+      contentId?: string;
+    }>;
+  }): string {
+    const headers = [
+      `From: ${opts.from ?? '"Alza.cz" <orders@alza.example>'}`,
+      `To: ${opts.to ?? "owner@example.com"}`,
+      `Subject: ${opts.subject ?? "Order Confirmation"}`,
+      `Date: ${opts.date ?? "Wed, 10 May 2023 09:30:00 +0000"}`,
+    ];
+    if (opts.messageId !== null) {
+      headers.push(`Message-ID: ${opts.messageId ?? `<inner-${++seq}@alza.example>`}`);
+    }
+    if (!opts.attachments || opts.attachments.length === 0) {
+      return [
+        ...headers,
+        "MIME-Version: 1.0",
+        'Content-Type: text/plain; charset="utf-8"',
+        "",
+        opts.text ?? "Original inner body.",
+        "",
+      ].join("\r\n");
+    }
+    const boundary = `----=_InnerBound_${++seq}`;
+    const lines = [
+      ...headers,
+      "MIME-Version: 1.0",
+      `Content-Type: multipart/mixed; boundary="${boundary}"`,
+      "",
+      `--${boundary}`,
+      'Content-Type: text/plain; charset="utf-8"',
+      "",
+      opts.text ?? "See attachment.",
+    ];
+    for (const att of opts.attachments) {
+      const isRfc822 = att.contentType.split(";")[0].trim().toLowerCase() === "message/rfc822";
+      lines.push(
+        `--${boundary}`,
+        `Content-Type: ${att.contentType}; name="${att.filename}"`,
+        `Content-Disposition: ${att.disposition ?? "attachment"}; filename="${att.filename}"`,
+      );
+      if (att.contentId) {
+        lines.push(`Content-ID: ${att.contentId}`);
+      }
+      if (isRfc822) {
+        lines.push("", decoder.decode(att.data));
+      } else {
+        lines.push("Content-Transfer-Encoding: base64", "", encodeBase64(att.data));
+      }
+    }
+    lines.push(`--${boundary}--`, "");
+    return lines.join("\r\n");
+  }
+
+  function buildThunderbirdForward(opts: {
+    to: string;
+    messageId?: string;
+    subject?: string;
+    text?: string;
+    html?: string;
+    emlParts: Array<{ filename: string; raw: string; disposition?: string }>;
+    extraParts?: Array<{
+      filename: string;
+      contentType: string;
+      disposition?: string;
+      data: Uint8Array;
+      contentId?: string;
+    }>;
+  }): Uint8Array {
+    const boundary = `----=_TbOuter_${++seq}`;
+    const lines = [
+      ...makeAuthHeaders({
+        to: opts.to,
+        subject: opts.subject ?? "[Fwd: Messages]",
+        messageId: opts.messageId ?? `<tb-outer-${++seq}@example.com>`,
+        contentType: `multipart/mixed; boundary="${boundary}"`,
+      }),
+      "",
+    ];
+    if (opts.text !== undefined) {
+      lines.push(
+        `--${boundary}`,
+        'Content-Type: text/plain; charset="utf-8"',
+        "",
+        opts.text,
+      );
+    }
+    if (opts.html !== undefined) {
+      lines.push(
+        `--${boundary}`,
+        'Content-Type: text/html; charset="utf-8"',
+        "",
+        opts.html,
+      );
+    }
+    for (const part of opts.emlParts) {
+      lines.push(
+        `--${boundary}`,
+        `Content-Type: message/rfc822; name="${part.filename}"`,
+        `Content-Disposition: ${part.disposition ?? "attachment"}; filename="${part.filename}"`,
+        "",
+        part.raw,
+      );
+    }
+    for (const extra of opts.extraParts ?? []) {
+      lines.push(
+        `--${boundary}`,
+        `Content-Type: ${extra.contentType}; name="${extra.filename}"`,
+        `Content-Disposition: ${extra.disposition ?? "attachment"}; filename="${extra.filename}"`,
+      );
+      if (extra.contentId) {
+        lines.push(`Content-ID: ${extra.contentId}`);
+      }
+      lines.push("Content-Transfer-Encoding: base64", "", encodeBase64(extra.data));
+    }
+    lines.push(`--${boundary}--`, "");
+    return encoder.encode(lines.join("\r\n"));
+  }
+
+  async function readAllItems(doStub: DurableObjectStub<GateDO>) {
+    return runInDurableObject(doStub, async (_instance, state) => {
+      const items = state.storage.sql
+        .exec<{
+          id: string;
+          collection: string;
+          tags_json: string;
+          metadata_json: string | null;
+          summary_json: string | null;
+          attachment_count: number;
+        }>("SELECT id, collection, tags_json, metadata_json, summary_json, attachment_count FROM items ORDER BY id ASC")
+        .toArray();
+      const bodies = state.storage.sql
+        .exec<{ item_id: string; body_json: string }>(
+          "SELECT item_id, body_json FROM item_bodies ORDER BY item_id ASC",
+        )
+        .toArray();
+      return { items, bodies };
+    });
+  }
+
+  async function setupTestVault(doStub: DurableObjectStub<GateDO>) {
+    const kp = (await crypto.subtle.generateKey(
+      {
+        name: "RSA-OAEP",
+        modulusLength: 2048,
+        publicExponent: new Uint8Array([1, 0, 1]),
+        hash: "SHA-256",
+      },
+      true,
+      ["encrypt", "decrypt"],
+    )) as CryptoKeyPair;
+    const fullPub = (await crypto.subtle.exportKey("jwk", kp.publicKey)) as JsonWebKey;
+    const publicKeyJwk: JsonWebKey = {
+      kty: "RSA",
+      alg: "RSA-OAEP-256",
+      n: fullPub.n,
+      e: fullPub.e,
+      key_ops: ["encrypt"],
+      ext: true,
+    };
+    await doStub.completeSetup({
+      publicKeyJwk,
+      kdfParams: {
+        v: 1,
+        alg: "PBKDF2-SHA256",
+        salt: toBase64Url(new Uint8Array(16).fill(4)),
+        iterations: LIMITS.PBKDF2_ITERATIONS,
+      },
+      authKeyHash: await sha256Base64Url(new Uint8Array(32).fill(5)),
+      wrappedPrivateKey: {
+        v: 1,
+        alg: "A256GCM",
+        format: "pkcs8",
+        iv: toBase64Url(new Uint8Array(12).fill(6)),
+        wrappedKey: toBase64Url(new Uint8Array(64).fill(7)),
+      },
+    });
+    return kp;
+  }
+
+  it("unwraps single Thunderbird HTML-empty forward (and inline disposition) into inbox with inner metadata and R2 PDF", async () => {
+    const testEnv = makeTestEnv();
+    const doStub = freshStub("tb-unwrap-single");
+    const blobs = new MemoryBlobStore();
+    const pdfBytes = encoder.encode("%PDF-1.4\nAlza Receipt\n%%EOF");
+    const inner = buildInnerEml({
+      from: '"Alza.cz" <orders@alza.example>',
+      subject: "Order #7788",
+      date: "Wed, 10 May 2023 09:30:00 +0000",
+      messageId: "<alza-7788@alza.example>",
+      text: "Thank you for your order!",
+      attachments: [
+        { filename: "alza-7788.pdf", contentType: "application/pdf", data: pdfBytes },
+      ],
+    });
+
+    const rawBytes = buildThunderbirdForward({
+      to: "inbox+shopping@example.com",
+      html: '<!DOCTYPE html><html><head><meta charset="utf-8"></head><body><p><br>&nbsp;</p></body></html>',
+      emlParts: [{ filename: "Order #7788.eml", raw: inner }],
+    });
+
+    const m1 = makeMockMessage({ to: "inbox+shopping@example.com", rawBytes });
+    await handleEmail(m1.message, testEnv, makeCtx(), { blobStore: blobs, doStub });
+    expect(m1.getRejected()).toBeNull();
+
+    const stored = await readAllItems(doStub);
+    expect(stored.items).toHaveLength(1);
+    const row = stored.items[0];
+    expect(row.collection).toBe("inbox");
+    expect(JSON.parse(row.tags_json)).toEqual(["shopping"]);
+    expect(row.attachment_count).toBe(1);
+    const meta = JSON.parse(row.metadata_json!) as ItemMetadata;
+    expect(meta.from).toBe("Alza.cz <orders@alza.example>");
+    expect(meta.subject).toBe("Order #7788");
+    expect(meta.forwarded_date).toBe("2023-05-10T09:30:00.000Z");
+    expect(meta.attachments[0].filename).toBe("alza-7788.pdf");
+
+    const ciphertext = await blobs.get(`inbox/${row.id}/0`);
+    expect(ciphertext).not.toBeNull();
+    expect(decoder.decode(ciphertext!)).not.toContain("%PDF-1.4");
+
+    const log = loggedLines[loggedLines.length - 1];
+    expect(log.event).toBe("email.ingest");
+    expect(log.outcome).toBe("ok");
+    expect(log.itemCount).toBe(1);
+    expect(log.itemId).toBe(row.id);
+    expect(log.skippedCount).toBe(0);
+    expect(log.attachmentCount).toBe(1);
+    expect(log.tagCount).toBe(1);
+
+    // Content-Disposition: inline on message/rfc822 also unwraps cleanly.
+    const innerInline = buildInnerEml({
+      subject: "Inline Forwarded",
+      messageId: "<inline-eml@alza.example>",
+    });
+    const mInline = makeMockMessage({
+      to: "inbox+shopping@example.com",
+      rawBytes: buildThunderbirdForward({
+        to: "inbox+shopping@example.com",
+        text: "   \r\n\t ",
+        emlParts: [{ filename: "inline.eml", raw: innerInline, disposition: "inline" }],
+      }),
+    });
+    await handleEmail(mInline.message, testEnv, makeCtx(), { blobStore: blobs, doStub });
+    expect(mInline.getRejected()).toBeNull();
+    const afterInline = await readAllItems(doStub);
+    expect(afterInline.items).toHaveLength(2);
+    const inlineMeta = JSON.parse(afterInline.items[1].metadata_json!) as ItemMetadata;
+    expect(inlineMeta.subject).toBe("Inline Forwarded");
+  });
+
+  it("unwraps Proton Mail Bridge literal 'Empty Message' placeholder but not notes that follow it", async () => {
+    const testEnv = makeTestEnv();
+    const doStub = freshStub("tb-unwrap-bridge-placeholder");
+    const blobs = new MemoryBlobStore();
+
+    const emlParts = [1, 2, 3].map((n) => ({
+      filename: `job-${n}.eml`,
+      raw: buildInnerEml({
+        subject: `Role #${n}`,
+        messageId: `<role-${n}@jobs.example>`,
+        text: `Job description ${n}`,
+      }),
+    }));
+
+    const mBridge = makeMockMessage({
+      to: "inbox+linkedin+jobs@example.com",
+      rawBytes: buildThunderbirdForward({
+        to: "inbox+linkedin+jobs@example.com",
+        subject: "Fwd: Role #1",
+        text: "Empty Message",
+        emlParts,
+      }),
+    });
+    await handleEmail(mBridge.message, testEnv, makeCtx(), { blobStore: blobs, doStub });
+    expect(mBridge.getRejected()).toBeNull();
+
+    const afterBridge = await readAllItems(doStub);
+    expect(afterBridge.items).toHaveLength(3);
+    const bridgeSubjects = afterBridge.items
+      .map((r) => (JSON.parse(r.metadata_json!) as ItemMetadata).subject)
+      .sort();
+    expect(bridgeSubjects).toEqual(["Role #1", "Role #2", "Role #3"]);
+    for (const row of afterBridge.items) {
+      expect(JSON.parse(row.tags_json)).toEqual(["linkedin", "jobs"]);
+    }
+    const bridgeLog = loggedLines[loggedLines.length - 1];
+    expect(bridgeLog.event).toBe("email.ingest");
+    expect(bridgeLog.outcome).toBe("ok");
+    expect(bridgeLog.itemCount).toBe(3);
+
+    // Extra text after "Empty Message" must NOT unwrap.
+    const mNote = makeMockMessage({
+      to: "inbox+linkedin+jobs@example.com",
+      rawBytes: buildThunderbirdForward({
+        to: "inbox+linkedin+jobs@example.com",
+        subject: "Fwd: With note",
+        text: "Empty Message\nActual note",
+        emlParts: [
+          {
+            filename: "noted.eml",
+            raw: buildInnerEml({
+              subject: "Should stay attached",
+              messageId: "<noted@jobs.example>",
+            }),
+          },
+        ],
+      }),
+    });
+    await handleEmail(mNote.message, testEnv, makeCtx(), { blobStore: blobs, doStub });
+    expect(mNote.getRejected()).toBeNull();
+    const afterNote = await readAllItems(doStub);
+    expect(afterNote.items).toHaveLength(4);
+    const noteMeta = JSON.parse(afterNote.items[3].metadata_json!) as ItemMetadata;
+    expect(noteMeta.subject).toBe("Fwd: With note");
+    expect(noteMeta.attachments).toHaveLength(1);
+  });
+
+  it("unwraps multi-select vault batch into 3 decryptable items with one aggregate log line", async () => {
+    const testEnv = makeTestEnv();
+    const doStub = freshStub("tb-unwrap-vault-batch");
+    const kp = await setupTestVault(doStub);
+    const blobs = new MemoryBlobStore();
+
+    const emlParts = [1, 2, 3].map((n) => ({
+      filename: `tax-${n}.eml`,
+      raw: buildInnerEml({
+        from: `"Tax ${n}" <tax${n}@gov.example>`,
+        subject: `Tax Notice #${n}`,
+        date: `2024-0${n}-15T10:00:00Z`,
+        messageId: `<tax-notice-${n}@gov.example>`,
+        text: `Notice body ${n}`,
+        attachments: [
+          {
+            filename: `notice-${n}.pdf`,
+            contentType: "application/pdf",
+            data: encoder.encode(`%PDF-1.4\nNotice ${n}\n%%EOF`),
+          },
+        ],
+      }),
+    }));
+
+    const m = makeMockMessage({
+      to: "vault+tax@example.com",
+      rawBytes: buildThunderbirdForward({
+        to: "vault+tax@example.com",
+        html: "<body><p><br></p></body>",
+        emlParts,
+      }),
+    });
+    await handleEmail(m.message, testEnv, makeCtx(), { blobStore: blobs, doStub });
+    expect(m.getRejected()).toBeNull();
+
+    const stored = await readAllItems(doStub);
+    expect(stored.items).toHaveLength(3);
+    const subjects: string[] = [];
+    for (const row of stored.items) {
+      expect(row.collection).toBe("vault");
+      expect(JSON.parse(row.tags_json)).toEqual(["tax"]);
+      expect(row.metadata_json).toBeNull();
+      expect(row.attachment_count).toBe(1);
+      const summaryEnv = JSON.parse(row.summary_json!) as SealedSummaryEnvelope;
+      const rawItemKey = new Uint8Array(
+        await crypto.subtle.decrypt(
+          { name: "RSA-OAEP" },
+          kp.privateKey,
+          fromBase64Url(summaryEnv.wrappedKey),
+        ),
+      );
+      const itemKey = await importAesKey(rawItemKey, ["decrypt"]);
+      const summary = JSON.parse(
+        await openVaultSummary(itemKey, row.id, summaryEnv),
+      ) as ItemMetadata;
+      subjects.push(summary.subject);
+      const bodyRow = stored.bodies.find((b) => b.item_id === row.id)!;
+      const body = JSON.parse(
+        await openVaultBody(itemKey, row.id, JSON.parse(bodyRow.body_json) as SealedBodyEnvelope),
+      ) as ItemContent;
+      expect(body.attachments).toHaveLength(1);
+      const attCipher = await blobs.get(`vault/${row.id}/0`);
+      expect(attCipher).not.toBeNull();
+      expect(decoder.decode(attCipher!)).not.toContain("%PDF-1.4");
+    }
+    expect(subjects.sort()).toEqual(["Tax Notice #1", "Tax Notice #2", "Tax Notice #3"]);
+
+    const log = loggedLines[loggedLines.length - 1];
+    expect(log.event).toBe("email.ingest");
+    expect(log.outcome).toBe("ok");
+    expect(log.collection).toBe("vault");
+    expect(log.itemCount).toBe(3);
+    expect(log.itemId).toBeUndefined();
+    expect(log.skippedCount).toBe(0);
+    expect(log.attachmentCount).toBe(3);
+  });
+
+  it("does NOT unwrap when outer body has text, when mixed with non-.eml attachment, and stops at depth 1", async () => {
+    const testEnv = makeTestEnv();
+    const doStub = freshStub("tb-unwrap-neg");
+    const blobs = new MemoryBlobStore();
+
+    // 1. Non-empty outer text prevents unwrapping.
+    const inner1 = buildInnerEml({
+      subject: "Attached Ref",
+      messageId: "<ref-1@example.com>",
+    });
+    const mWithText = makeMockMessage({
+      to: "inbox@example.com",
+      rawBytes: buildThunderbirdForward({
+        to: "inbox@example.com",
+        subject: "FYI see attached",
+        text: "Here is the reference email.",
+        emlParts: [{ filename: "ref.eml", raw: inner1 }],
+      }),
+    });
+    await handleEmail(mWithText.message, testEnv, makeCtx(), { blobStore: blobs, doStub });
+    expect(mWithText.getRejected()).toBeNull();
+
+    // 2. Empty body + .eml + real PDF prevents unwrapping (nothing lost).
+    const mMixed = makeMockMessage({
+      to: "inbox@example.com",
+      rawBytes: buildThunderbirdForward({
+        to: "inbox@example.com",
+        subject: "Mixed Wrapper",
+        emlParts: [{ filename: "ref2.eml", raw: buildInnerEml({ messageId: "<ref-2@example.com>" }) }],
+        extraParts: [
+          {
+            filename: "extra.pdf",
+            contentType: "application/pdf",
+            disposition: "attachment",
+            data: encoder.encode("%PDF-1.4\nextra\n%%EOF"),
+          },
+        ],
+      }),
+    });
+    await handleEmail(mMixed.message, testEnv, makeCtx(), { blobStore: blobs, doStub });
+    expect(mMixed.getRejected()).toBeNull();
+
+    // 3. Depth 2 nested message/rfc822 stays a downloadable attachment on the depth-1 item.
+    const innerDepth2 = buildInnerEml({
+      subject: "Deep Nested",
+      messageId: "<deep-2@example.com>",
+      text: "Deep body",
+    });
+    const innerDepth1 = buildInnerEml({
+      subject: "Outer Wrapped",
+      messageId: "<depth-1@example.com>",
+      text: "",
+      attachments: [
+        {
+          filename: "nested.eml",
+          contentType: "message/rfc822",
+          data: encoder.encode(innerDepth2),
+        },
+      ],
+    });
+    const mDepth2 = makeMockMessage({
+      to: "inbox@example.com",
+      rawBytes: buildThunderbirdForward({
+        to: "inbox@example.com",
+        emlParts: [{ filename: "depth1.eml", raw: innerDepth1 }],
+      }),
+    });
+    await handleEmail(mDepth2.message, testEnv, makeCtx(), { blobStore: blobs, doStub });
+    expect(mDepth2.getRejected()).toBeNull();
+
+    const stored = await readAllItems(doStub);
+    expect(stored.items).toHaveLength(3);
+    const metas = stored.items.map((r) => JSON.parse(r.metadata_json!) as ItemMetadata);
+    expect(metas[0].subject).toBe("FYI see attached");
+    expect(metas[0].attachments).toHaveLength(1);
+    expect(metas[1].subject).toBe("Mixed Wrapper");
+    expect(metas[1].attachments).toHaveLength(2);
+    expect(metas[2].subject).toBe("Outer Wrapped");
+    expect(metas[2].attachments).toHaveLength(1);
+    expect(metas[2].attachments[0].filename).toBe("nested.eml");
+  });
+
+  it("handles duplicate skipping, all-duplicate rejection with Telegram alert, and SHA-256 fallback", async () => {
+    const testEnv = makeTestEnv({ NOTIFY_ON_ERRORS: "true" });
+    const doStub = freshStub("tb-unwrap-dedup");
+    const blobs = new MemoryBlobStore();
+    const alerts: string[] = [];
+    const tgFetch = vi.fn(async (_u: RequestInfo | URL, init?: RequestInit) => {
+      const parsed = JSON.parse(String(init?.body ?? "{}")) as { text?: string };
+      alerts.push(parsed.text ?? "");
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const emlA = buildInnerEml({ subject: "Item A", messageId: "<dup-a@example.com>" });
+    const emlB = buildInnerEml({ subject: "Item B", messageId: "<dup-b@example.com>" });
+
+    // Initial single forward stores A.
+    const m1 = makeMockMessage({
+      to: "inbox@example.com",
+      rawBytes: buildThunderbirdForward({
+        to: "inbox@example.com",
+        emlParts: [{ filename: "a.eml", raw: emlA }],
+      }),
+    });
+    await handleEmail(m1.message, testEnv, makeCtx(), { blobStore: blobs, doStub, fetchFn: tgFetch });
+    expect(m1.getRejected()).toBeNull();
+    expect(alerts).toHaveLength(0);
+
+    // Re-forwarding A alone (all duplicates) rejects + alerts Telegram.
+    const mDupAll = makeMockMessage({
+      to: "inbox@example.com",
+      rawBytes: buildThunderbirdForward({
+        to: "inbox@example.com",
+        emlParts: [{ filename: "a.eml", raw: emlA }],
+      }),
+    });
+    await handleEmail(mDupAll.message, testEnv, makeCtx(), { blobStore: blobs, doStub, fetchFn: tgFetch });
+    expect(mDupAll.getRejected()).toBe("Message rejected");
+    const dupLog = loggedLines[loggedLines.length - 1];
+    expect(dupLog.errorCode).toBe("duplicate_message_id");
+    expect(dupLog.itemCount).toBe(0);
+    expect(dupLog.skippedCount).toBe(1);
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]).toContain("duplicate_message_id");
+
+    // Multi-forward [A, B] skips A and stores B cleanly (no reject).
+    const mMixedDup = makeMockMessage({
+      to: "inbox@example.com",
+      rawBytes: buildThunderbirdForward({
+        to: "inbox@example.com",
+        emlParts: [
+          { filename: "a.eml", raw: emlA },
+          { filename: "b.eml", raw: emlB },
+        ],
+      }),
+    });
+    await handleEmail(mMixedDup.message, testEnv, makeCtx(), { blobStore: blobs, doStub, fetchFn: tgFetch });
+    expect(mMixedDup.getRejected()).toBeNull();
+    const partialDupLog = loggedLines[loggedLines.length - 1];
+    expect(partialDupLog.outcome).toBe("ok");
+    expect(partialDupLog.itemCount).toBe(1);
+    expect(partialDupLog.skippedCount).toBe(1);
+    expect((await readAllItems(doStub)).items).toHaveLength(2);
+
+    // Missing inner Message-ID uses deterministic SHA-256 fallback.
+    const noMid = buildInnerEml({ subject: "No MID", messageId: null, text: "Unique body" });
+    const mNoMid1 = makeMockMessage({
+      to: "inbox@example.com",
+      rawBytes: buildThunderbirdForward({
+        to: "inbox@example.com",
+        emlParts: [{ filename: "nomid.eml", raw: noMid }],
+      }),
+    });
+    await handleEmail(mNoMid1.message, testEnv, makeCtx(), { blobStore: blobs, doStub, fetchFn: tgFetch });
+    expect(mNoMid1.getRejected()).toBeNull();
+
+    const mNoMid2 = makeMockMessage({
+      to: "inbox@example.com",
+      rawBytes: buildThunderbirdForward({
+        to: "inbox@example.com",
+        emlParts: [{ filename: "nomid.eml", raw: noMid }],
+      }),
+    });
+    await handleEmail(mNoMid2.message, testEnv, makeCtx(), { blobStore: blobs, doStub, fetchFn: tgFetch });
+    expect(mNoMid2.getRejected()).toBe("Message rejected");
+    expect(loggedLines[loggedLines.length - 1].errorCode).toBe("duplicate_message_id");
+  });
+
+  it("continues on per-item validation errors and aborts early on 5xx storage outages", async () => {
+    const testEnv = makeTestEnv({ NOTIFY_ON_ERRORS: "true" });
+    const doStub = freshStub("tb-unwrap-partial");
+    const blobs = new MemoryBlobStore();
+    const alerts: string[] = [];
+    const tgFetch = vi.fn(async (_u: RequestInfo | URL, init?: RequestInit) => {
+      const parsed = JSON.parse(String(init?.body ?? "{}")) as { text?: string };
+      alerts.push(parsed.text ?? "");
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const valid1 = buildInnerEml({ subject: "Valid 1", messageId: "<p-1@example.com>" });
+    const bad = "not an email at all";
+    const valid3 = buildInnerEml({ subject: "Valid 3", messageId: "<p-3@example.com>" });
+
+    const mValFail = makeMockMessage({
+      to: "inbox@example.com",
+      rawBytes: buildThunderbirdForward({
+        to: "inbox@example.com",
+        emlParts: [
+          { filename: "1.eml", raw: valid1 },
+          { filename: "2.eml", raw: bad },
+          { filename: "3.eml", raw: valid3 },
+        ],
+      }),
+    });
+    await handleEmail(mValFail.message, testEnv, makeCtx(), { blobStore: blobs, doStub, fetchFn: tgFetch });
+    expect(mValFail.getRejected()).toBe("Message rejected");
+    expect((await readAllItems(doStub)).items).toHaveLength(2);
+    const valLog = loggedLines[loggedLines.length - 1];
+    expect(valLog.errorCode).toBe("parse_error");
+    expect(valLog.itemCount).toBe(2);
+    expect(valLog.failedCount).toBe(1);
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]).toContain("parse_error");
+
+    // 5xx blob_put_failed on #2 keeps #1, rolls back #2, and aborts before #3.
+    const doStub2 = freshStub("tb-unwrap-5xx");
+    const blobs2 = new MemoryBlobStore();
+    blobs2.failOnPutKeyIndex = 1;
+    const withPdf = (n: number) =>
+      buildInnerEml({
+        subject: `PDF ${n}`,
+        messageId: `<pdf-${n}@example.com>`,
+        attachments: [
+          {
+            filename: `doc-${n}.pdf`,
+            contentType: "application/pdf",
+            data: encoder.encode(`%PDF-1.4\nDoc ${n}\n%%EOF`),
+          },
+        ],
+      });
+
+    const m5xx = makeMockMessage({
+      to: "inbox@example.com",
+      rawBytes: buildThunderbirdForward({
+        to: "inbox@example.com",
+        emlParts: [
+          { filename: "p1.eml", raw: withPdf(1) },
+          { filename: "p2.eml", raw: withPdf(2) },
+          { filename: "p3.eml", raw: withPdf(3) },
+        ],
+      }),
+    });
+    await handleEmail(m5xx.message, testEnv, makeCtx(), { blobStore: blobs2, doStub: doStub2, fetchFn: tgFetch });
+    expect(m5xx.getRejected()).toBe("Message rejected");
+    expect((await readAllItems(doStub2)).items).toHaveLength(1);
+    expect(blobs2.putCalls).toHaveLength(2);
+    const fail5xxLog = loggedLines[loggedLines.length - 1];
+    expect(fail5xxLog.errorCode).toBe("blob_put_failed");
+    expect(fail5xxLog.itemCount).toBe(1);
+    expect(fail5xxLog.failedCount).toBe(1);
+    expect(alerts).toHaveLength(2);
+    expect(alerts[1]).toContain("blob_put_failed");
+  });
+
+  it("strips leaked X-Pm-* header prefixes from unwrapped inner HTML emails", async () => {
+    const testEnv = makeTestEnv();
+    const doStub = freshStub("tb-unwrap-xpm-strip");
+    const blobs = new MemoryBlobStore();
+
+    const innerWithLeak = [
+      'From: "LinkedIn Job Alerts" <jobalerts-noreply@linkedin.com>',
+      "To: owner@example.com",
+      "Subject: Avenga Android Engineer",
+      "Date: Mon, 28 Dec 2026 08:47:56 +0000",
+      "Message-ID: <li-leak@linkedin.example>",
+      "MIME-Version: 1.0",
+      "Content-Type: text/html; charset=utf-8",
+      "X-Long-Header: abcdef",
+      "wNj0DcNNUzs1JnIlX-Pm-Origin: external",
+      "X-Pm-Transfer-Encryption: TLSv1.3",
+      "X-Pm-List-Identifier: @jobalerts-noreply@linkedin.com",
+      "",
+      "<html><body><p>Job alert</p></body></html>",
+      "",
+    ].join("\r\n");
+
+    const m = makeMockMessage({
+      to: "inbox+linkedin@example.com",
+      rawBytes: buildThunderbirdForward({
+        to: "inbox+linkedin@example.com",
+        text: "Empty Message",
+        emlParts: [{ filename: "alert.eml", raw: innerWithLeak }],
+      }),
+    });
+    await handleEmail(m.message, testEnv, makeCtx(), { blobStore: blobs, doStub });
+    expect(m.getRejected()).toBeNull();
+
+    const stored = await readAllItems(doStub);
+    expect(stored.items).toHaveLength(1);
+    const inboxKey = await importAesKey(
+      decodeBase64(testEnv.INBOX_KEY),
+      ["decrypt"],
+    );
+    const bodyEnv = JSON.parse(stored.bodies[0].body_json) as SealedBodyEnvelope;
+    const content = JSON.parse(
+      await openInboxBody(inboxKey, stored.items[0].id, bodyEnv),
+    ) as ItemContent;
+    expect(content.html).not.toBeNull();
+    expect(content.html!.startsWith("<html")).toBe(true);
+    expect(content.html!).not.toContain("X-Pm-Origin");
+    expect(content.html!).toContain("Job alert");
+  });
+});

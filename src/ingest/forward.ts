@@ -187,13 +187,41 @@ function stripHtmlComments(input: string): string {
   return out;
 }
 
+const LEAKED_HEADER_SCAN_CHARS = 16 * 1024;
+const LEAKED_HTML_DOC_START_RE =
+  /(?:^|\r?\n)\r?\n[ \t]*(?=<(?:!doctype\b|html\b))/i;
+const LEAKED_HTML_TAG_RE =
+  /<(?:!doctype|html|head|body|div|p|span|table|br|a|img|style|script)\b/i;
+const LEAKED_MAIL_HEADER_RE =
+  /(?:(?:^|\r?\n)(?:X-[A-Za-z0-9-]+|Received|DKIM-Signature|ARC-[A-Za-z0-9-]+|Authentication-Results|Return-Path|Delivered-To|MIME-Version|Content-Type|Content-Transfer-Encoding|Message-ID|Date|From|To|Subject)|X-Pm-[A-Za-z0-9-]+):[ \t]/i;
+
+/**
+ * Strips leaked mail header blocks (e.g., `X-Pm-*` headers after an SMTP
+ * 998-byte hard-wrapped header continuation without leading whitespace) that
+ * precede `<!doctype html>` / `<html>`.
+ */
+export function stripLeakedHtmlHeaderPrefix(html: string): string {
+  const head = html.slice(0, LEAKED_HEADER_SCAN_CHARS);
+  const match = LEAKED_HTML_DOC_START_RE.exec(head);
+  if (!match) return html;
+  const prefix = head.slice(0, match.index);
+  if (prefix.trim().length === 0) return html;
+  if (LEAKED_HTML_TAG_RE.test(prefix)) return html;
+  if (!LEAKED_MAIL_HEADER_RE.test(prefix)) return html;
+  return html.slice(match.index + match[0].length);
+}
+
 /**
  * Linear, non-backtracking HTML-to-plain-text stripper for safe text-only
  * previews (docs/designs/items-triage-and-retention.md §4.2, §4.4).
  */
 export function stripHtmlToText(html: string, maxChars: number): string {
-  const maxRawChars = Math.min(html.length, Math.max(maxChars * 4, 64 * 1024));
-  const prefix = html.slice(0, maxRawChars);
+  const cleanedHtml = stripLeakedHtmlHeaderPrefix(html);
+  const maxRawChars = Math.min(
+    cleanedHtml.length,
+    Math.max(maxChars * 4, 64 * 1024),
+  );
+  const prefix = cleanedHtml.slice(0, maxRawChars);
   const withoutBlocks = stripHtmlComments(
     stripRawTagBlock(stripRawTagBlock(prefix, "script"), "style"),
   )
@@ -209,7 +237,7 @@ export function stripHtmlToText(html: string, maxChars: number): string {
 }
 
 function stripHtmlPrefix(html: string): string {
-  const prefix = html.slice(0, HTML_RAW_PREFIX_CHARS);
+  const prefix = stripLeakedHtmlHeaderPrefix(html).slice(0, HTML_RAW_PREFIX_CHARS);
   const withoutBlocks = stripHtmlComments(
     stripRawTagBlock(stripRawTagBlock(prefix, "script"), "style"),
   )

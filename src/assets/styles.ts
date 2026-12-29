@@ -770,6 +770,9 @@ select.rc-btn {
 .rc-modal {
   width: 100%;
   max-width: 420px;
+  max-height: calc(100vh - 32px);
+  display: flex;
+  flex-direction: column;
   background: var(--shell);
   border: 1px solid var(--border-strong);
   border-radius: 12px;
@@ -778,6 +781,7 @@ select.rc-btn {
 }
 
 .rc-modal-head {
+  flex-shrink: 0;
   padding: 12px 16px;
   border-bottom: 1px solid var(--border);
   display: flex;
@@ -791,9 +795,12 @@ select.rc-btn {
   display: flex;
   flex-direction: column;
   gap: 12px;
+  overflow-y: auto;
+  min-height: 0;
 }
 
 .rc-modal-foot {
+  flex-shrink: 0;
   padding: 10px 16px;
   border-top: 1px solid var(--border);
   background: var(--pane);
@@ -1048,5 +1055,76 @@ select.rc-btn {
   .rc-window.mobile-inspector-open .rc-mobile-back {
     display: inline-flex;
   }
+}
+
+/* Import modal */
+.rc-dropzone {
+  border: 1px dashed var(--border-strong);
+  border-radius: 8px;
+  padding: 16px 12px;
+  background: var(--shell);
+  text-align: center;
+  color: var(--muted);
+  font-size: 0.82rem;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  transition: border-color 100ms ease, background-color 100ms ease;
+}
+
+.rc-dropzone.drag-over {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--fg);
+}
+
+.rc-dropzone-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  justify-content: center;
+}
+
+.rc-import-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 0.78rem;
+  color: var(--fg-2);
+}
+
+.rc-import-reauth {
+  border: 1px solid var(--warn);
+  border-radius: 8px;
+  padding: 10px;
+  background: var(--pane);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.rc-import-reauth form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.rc-import-failures {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--shell);
+  padding: 6px 8px;
+  max-height: 140px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 0.75rem;
+}
+
+.rc-import-failure-row {
+  color: var(--danger-fg);
+  word-break: break-word;
 }
 `;

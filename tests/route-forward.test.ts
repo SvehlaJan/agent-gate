@@ -7,6 +7,7 @@ import {
   sanitizeAttachmentFilename,
   shouldKeepAttachment,
   stripHtmlToText,
+  stripLeakedHtmlHeaderPrefix,
 } from "../src/ingest/forward";
 import { LIMITS } from "../src/config";
 
@@ -712,5 +713,38 @@ describe("extractForwardedDate & Czech forward markers", () => {
       "<style>body{color:red}</style><script>alert(1)</script><!-- secret --><div>Hello &amp; <b>world</b></div><p>Line 2</p>";
     expect(stripHtmlToText(html, 100)).toBe("Hello & world\n\nLine 2");
     expect(stripHtmlToText(`<p>${"x".repeat(500)}</p>`, 50).length).toBe(50);
+  });
+
+  it("stripLeakedHtmlHeaderPrefix strips leaked X-Pm-* and mail headers before <html>/<!doctype>", () => {
+    const linkedInLeak = [
+      "wNj0DcNNUzs1JnIlbu91lYWijoIYxWslZWLXY1RVzcm1XBLXN33jRXaCa9J0sfXynNIaQWi2IiOjYy MI0Mj5GUMOATz4EDZDNjFgwMjimQZfX0X-Pm-Origin: external",
+      "X-Pm-Transfer-Encryption: TLSv1.3 with cipher TLS_AES_256_GCM_SHA384 (256/256 bits)",
+      "X-Pm-List-Identifier: @jobalerts-noreply@linkedin.com",
+      "",
+      '<html lang="en"><body><p>Hi</p></body></html>',
+    ].join("\n");
+    expect(stripLeakedHtmlHeaderPrefix(linkedInLeak)).toBe(
+      '<html lang="en"><body><p>Hi</p></body></html>',
+    );
+    expect(stripHtmlToText(linkedInLeak, 100)).toBe("Hi");
+
+    const angleBracketLeak = [
+      "Return-Path: <bounce@linkedin.com>",
+      "X-Pm-Origin: external",
+      "",
+      "<!DOCTYPE html><html><body>Job</body></html>",
+    ].join("\r\n");
+    expect(stripLeakedHtmlHeaderPrefix(angleBracketLeak)).toBe(
+      "<!DOCTYPE html><html><body>Job</body></html>",
+    );
+
+    const realHtmlWithHeaderText =
+      "<div>X-Pm-Origin: test</div>\n\n<html><body>Keep</body></html>";
+    expect(stripLeakedHtmlHeaderPrefix(realHtmlWithHeaderText)).toBe(
+      realHtmlWithHeaderText,
+    );
+
+    const normalHtml = "  \n<!DOCTYPE html><html><body>Normal</body></html>";
+    expect(stripLeakedHtmlHeaderPrefix(normalHtml)).toBe(normalHtml);
   });
 });

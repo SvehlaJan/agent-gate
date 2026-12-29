@@ -109,11 +109,28 @@ export const CRYPTO_JS = `(function () {
     });
   }
 
+  var LEAKED_HEADER_SCAN_CHARS = 16384;
+  var LEAKED_HTML_DOC_START_RE = /(?:^|\\r?\\n)\\r?\\n[ \\t]*(?=<(?:!doctype\\b|html\\b))/i;
+  var LEAKED_HTML_TAG_RE = /<(?:!doctype|html|head|body|div|p|span|table|br|a|img|style|script)\\b/i;
+  var LEAKED_MAIL_HEADER_RE = /(?:(?:^|\\r?\\n)(?:X-[A-Za-z0-9-]+|Received|DKIM-Signature|ARC-[A-Za-z0-9-]+|Authentication-Results|Return-Path|Delivered-To|MIME-Version|Content-Type|Content-Transfer-Encoding|Message-ID|Date|From|To|Subject)|X-Pm-[A-Za-z0-9-]+):[ \\t]/i;
+
+  function stripLeakedHtmlHeaderPrefix(html) {
+    var head = html.slice(0, LEAKED_HEADER_SCAN_CHARS);
+    var match = LEAKED_HTML_DOC_START_RE.exec(head);
+    if (!match) return html;
+    var prefix = head.slice(0, match.index);
+    if (prefix.trim().length === 0) return html;
+    if (LEAKED_HTML_TAG_RE.test(prefix)) return html;
+    if (!LEAKED_MAIL_HEADER_RE.test(prefix)) return html;
+    return html.slice(match.index + match[0].length);
+  }
+
   function stripHtmlToText(html, maxChars) {
     var limit = typeof maxChars === "number" && maxChars > 0 ? maxChars : 65536;
     if (!html) return "";
-    var maxRaw = Math.min(html.length, Math.max(limit * 4, 65536));
-    var prefix = html.slice(0, maxRaw);
+    var docHtml = stripLeakedHtmlHeaderPrefix(html);
+    var maxRaw = Math.min(docHtml.length, Math.max(limit * 4, 65536));
+    var prefix = docHtml.slice(0, maxRaw);
     var cleaned = stripHtmlComments(
       stripRawTagBlock(stripRawTagBlock(prefix, "script"), "style")
     )

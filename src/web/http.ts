@@ -169,6 +169,91 @@ export async function readJsonBodyLimited(
   }
 }
 
+export async function readRawBodyLimited(
+  request: Request,
+  maxBytes: number,
+): Promise<
+  | { ok: true; bytes: Uint8Array }
+  | { ok: false; status: 413 | 400; errorCode: string; message: string }
+> {
+  const rawCl = request.headers.get("Content-Length");
+  if (rawCl !== null && /^\d+$/.test(rawCl.trim())) {
+    const cl = Number(rawCl.trim());
+    if (Number.isSafeInteger(cl) && cl > maxBytes) {
+      return {
+        ok: false,
+        status: 413,
+        errorCode: "oversize_raw_email",
+        message: "Email exceeds maximum allowed raw size",
+      };
+    }
+  }
+  if (!request.body) {
+    return {
+      ok: false,
+      status: 400,
+      errorCode: "empty_body",
+      message: "Request body is required",
+    };
+  }
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value.byteLength === 0) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        return {
+          ok: false,
+          status: 413,
+          errorCode: "oversize_raw_email",
+          message: "Email exceeds maximum allowed raw size",
+        };
+      }
+      chunks.push(value);
+    }
+  } catch {
+    await reader.cancel().catch(() => {});
+    return {
+      ok: false,
+      status: 400,
+      errorCode: "stream_error",
+      message: "Failed to read request body",
+    };
+  } finally {
+    reader.releaseLock();
+  }
+
+  if (total === 0) {
+    return {
+      ok: false,
+      status: 400,
+      errorCode: "empty_body",
+      message: "Empty .eml body",
+    };
+  }
+
+  if (chunks.length === 1) {
+    const only = chunks[0];
+    chunks.length = 0;
+    return { ok: true, bytes: only };
+  }
+
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  chunks.length = 0;
+  return { ok: true, bytes: out };
+}
+
 export async function verifyBearerSession(
   request: Request,
   config: AppConfig,

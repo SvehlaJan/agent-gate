@@ -13,6 +13,7 @@ import {
   validateSetupPayload,
 } from "../crypto";
 import { parseStrictIso8601 } from "../date";
+import { type ImportEmlParams, importRawEml } from "../email";
 import type { GateDO } from "../gate-do";
 import { computeIpTag, logEvent } from "../log";
 import { sendThrottledErrorAlert } from "../telegram";
@@ -24,6 +25,7 @@ import {
   jsonErr,
   jsonOk,
   readJsonBodyLimited,
+  readRawBodyLimited,
   renderHtmlPage,
   verifyBearerSession,
 } from "./http";
@@ -161,6 +163,8 @@ const ITEMS_PAGE_BODY = `
           <option value="">All yrs</option>
         </select>
         <button id="sort-toggle-btn" type="button" class="rc-btn">Orig ↓</button>
+        <button id="refresh-btn" type="button" class="rc-btn">Refresh</button>
+        <button id="import-btn" type="button" class="rc-btn">Import</button>
         <button id="load-all-btn" type="button" class="rc-btn">Load all</button>
         <button id="lock-btn" type="button" class="rc-btn">Lock</button>
       </div>
@@ -206,6 +210,8 @@ const ITEMS_PAGE_BODY = `
         <span class="rc-hint"><kbd class="rc-kbd">j/k</kbd> Move</span>
         <span class="rc-hint"><kbd class="rc-kbd">X</kbd> Select</span>
         <span class="rc-hint"><kbd class="rc-kbd">E</kbd> Edit</span>
+        <span class="rc-hint"><kbd class="rc-kbd">R</kbd> Refresh</span>
+        <span class="rc-hint"><kbd class="rc-kbd">I</kbd> Import</span>
         <span class="rc-hint"><kbd class="rc-kbd">/</kbd> Search</span>
         <span class="rc-hint"><kbd class="rc-kbd">L</kbd> Lock</span>
       </div>
@@ -239,6 +245,59 @@ const ITEMS_PAGE_BODY = `
           <button id="edit-save-btn" type="submit" class="primary">Save changes ↵</button>
         </div>
       </form>
+    </div>
+  </div>
+
+  <div id="import-modal-scrim" class="rc-modal-scrim hidden" role="dialog" aria-modal="true" aria-labelledby="import-modal-title">
+    <div class="rc-modal">
+      <div class="rc-modal-head">
+        <div>
+          <div id="import-modal-title" class="item-subject">Import .eml files</div>
+          <div class="muted">Upload exported emails directly into Inbox or Vault</div>
+        </div>
+        <kbd class="rc-kbd" aria-hidden="true">Esc</kbd>
+      </div>
+      <div class="rc-modal-body">
+        <div id="import-status" class="banner hidden" role="status"></div>
+        <div>
+          <label>Collection</label>
+          <div id="import-col-seg" class="rc-seg" role="group" aria-label="Import collection">
+            <button type="button" data-col="inbox" class="active">Inbox</button>
+            <button type="button" data-col="vault">Vault</button>
+          </div>
+        </div>
+        <div>
+          <label for="import-tags-input">Tags for batch (comma-separated, max 5)</label>
+          <input id="import-tags-input" class="rc-input-field" type="text" placeholder="alza, purchases">
+        </div>
+        <div id="import-dropzone" class="rc-dropzone">
+          <div>Drop .eml files or a folder here</div>
+          <div class="rc-dropzone-actions">
+            <button id="import-files-btn" type="button" class="rc-btn">Choose .eml files</button>
+            <button id="import-folder-btn" type="button" class="rc-btn">Choose folder</button>
+          </div>
+          <input id="import-files-input" type="file" accept=".eml,message/rfc822" multiple class="hidden">
+          <input id="import-folder-input" type="file" webkitdirectory multiple class="hidden">
+        </div>
+        <div id="import-queue-summary" class="rc-mono muted">No files selected.</div>
+        <div id="import-progress-wrap" class="rc-import-progress hidden" role="status">
+          <div id="import-progress-label" class="rc-mono">0 / 0</div>
+          <div class="rc-progress-track"><div id="import-progress-fill" class="rc-progress-fill"></div></div>
+        </div>
+        <div id="import-reauth-panel" class="rc-import-reauth hidden">
+          <div class="banner banner-warn">Session expired — unlock to resume remaining files.</div>
+          <form id="import-reauth-form">
+            <input type="text" name="username" value="gate" readonly autocomplete="username" class="rc-input-field">
+            <input id="import-reauth-pass" name="password" type="password" autocomplete="current-password" required placeholder="Vault passphrase" class="rc-input-field">
+            <button id="import-reauth-btn" type="submit" class="primary">Unlock &amp; Resume</button>
+          </form>
+        </div>
+        <div id="import-failures" class="rc-import-failures hidden"></div>
+      </div>
+      <div class="rc-modal-foot">
+        <button id="import-close-btn" type="button">Close</button>
+        <button id="import-start-btn" type="button" class="primary" disabled>Import</button>
+      </div>
     </div>
   </div>
 </main>`;
@@ -415,6 +474,7 @@ export async function handleWebRequest(
     pathname === "/api/auth/verify" ||
     pathname === "/items" ||
     pathname === "/api/items" ||
+    pathname === "/api/import/eml" ||
     pathname === "/api/agents-enabled" ||
     isBulkTagsPath ||
     isBulkDeletePath ||
@@ -958,7 +1018,7 @@ export async function handleWebRequest(
     }
 
     const result = await doStub.listAllItems({ collection, tag, before, limit });
-    return jsonOk(result);
+    return jsonOk({ ...result, maxRawEmailBytes: config.maxRawEmailBytes });
   }
 
   // POST /api/items/bulk-tags (MUST match before /api/items/:id)
@@ -1326,6 +1386,180 @@ export async function handleWebRequest(
       durationMs: Date.now() - startedAt,
     });
     return jsonOk({ ok: true, id: info.id, tagsSummary });
+  }
+
+  // POST /api/import/eml (authenticated raw RFC 5322 import; narrow non-JSON exception)
+  if (pathname === "/api/import/eml") {
+    if (request.method !== "POST") {
+      return new Response(null, {
+        status: 405,
+        headers: { Allow: "POST", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" },
+      });
+    }
+    const guard = checkMutatingOriginAndContentType(request, config, false);
+    if (!guard.ok) {
+      return jsonErr(guard.message, traceId, guard.status, { errorCode: guard.errorCode });
+    }
+    const rawCt = request.headers.get("Content-Type") ?? "";
+    const mediaType = rawCt.split(";")[0].trim().toLowerCase();
+    if (mediaType !== "message/rfc822") {
+      return jsonErr("Content-Type must be message/rfc822", traceId, 415, {
+        errorCode: "unsupported_media_type",
+      });
+    }
+    const session = await verifyBearerSession(request, config);
+    if (!session.ok) {
+      return jsonErr("Unauthorized", traceId, 401);
+    }
+
+    for (const key of url.searchParams.keys()) {
+      if (key !== "collection" && key !== "tags") {
+        return jsonErr("Unrecognized query parameter", traceId, 400);
+      }
+    }
+    const rawCollection = url.searchParams.get("collection");
+    if (rawCollection !== "inbox" && rawCollection !== "vault") {
+      return jsonErr("collection must be 'inbox' or 'vault'", traceId, 400);
+    }
+    const collection: Collection = rawCollection;
+
+    let tags: string[] = [];
+    const rawTags = url.searchParams.get("tags");
+    if (rawTags !== null && rawTags.trim() !== "") {
+      const splitTags = rawTags
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const tRes = normalizeAndValidateTags(splitTags, LIMITS.MAX_TAGS);
+      if (!tRes.ok) {
+        return jsonErr(tRes.message, traceId, 400);
+      }
+      tags = tRes.tags;
+    }
+
+    let importParams: ImportEmlParams;
+    {
+      const bodyRes = await readRawBodyLimited(request, config.maxRawEmailBytes);
+      if (!bodyRes.ok) {
+        logEvent(config, {
+          traceId,
+          event: "items.import",
+          outcome: "reject",
+          errorCode: bodyRes.errorCode,
+          collection,
+          tagCount: tags.length,
+          status: bodyRes.status,
+          ipTag,
+          durationMs: Date.now() - startedAt,
+        });
+        return jsonErr(bodyRes.message, traceId, bodyRes.status, {
+          errorCode: bodyRes.errorCode,
+        });
+      }
+      const blobStore = deps?.blobStore ?? new R2BlobStore(env.BLOBS);
+      let rawBytes: Uint8Array | null = bodyRes.bytes;
+      importParams = {
+        rawBytes,
+        collection,
+        tags,
+        config,
+        doStub,
+        blobStore,
+      };
+      rawBytes = null;
+    }
+
+    let result: Awaited<ReturnType<typeof importRawEml>>;
+    try {
+      result = await importRawEml(importParams);
+    } catch {
+      logEvent(config, {
+        traceId,
+        event: "items.import",
+        outcome: "reject",
+        errorCode: "internal_error",
+        collection,
+        tagCount: tags.length,
+        status: 500,
+        ipTag,
+        durationMs: Date.now() - startedAt,
+      });
+      await sendThrottledErrorAlert(
+        config,
+        doStub,
+        { event: "items.import", errorCode: "internal_error" },
+        fetchFn,
+      );
+      return jsonErr("Internal server error", traceId, 500, {
+        errorCode: "internal_error",
+      });
+    }
+
+    if (!result.ok) {
+      logEvent(config, {
+        traceId,
+        event: "items.import",
+        outcome: "reject",
+        errorCode: result.errorCode,
+        collection,
+        tagCount: tags.length,
+        ...result.sizes,
+        status: result.status,
+        ipTag,
+        durationMs: Date.now() - startedAt,
+      });
+      if (result.status >= 500) {
+        await sendThrottledErrorAlert(
+          config,
+          doStub,
+          { event: "items.import", errorCode: result.errorCode, sizes: result.sizes },
+          fetchFn,
+        );
+      }
+      return jsonErr(result.message, traceId, result.status, {
+        errorCode: result.errorCode,
+      });
+    }
+
+    if (result.status === "duplicate") {
+      logEvent(config, {
+        traceId,
+        event: "items.import",
+        outcome: "ok",
+        errorCode: "duplicate_message_id",
+        collection,
+        tagCount: tags.length,
+        ...result.sizes,
+        status: 200,
+        ipTag,
+        durationMs: Date.now() - startedAt,
+      });
+      return jsonOk({ status: "duplicate", collection }, 200);
+    }
+
+    logEvent(config, {
+      traceId,
+      event: "items.import",
+      outcome: "ok",
+      itemId: result.id,
+      collection,
+      tagCount: result.tags.length,
+      attachmentCount: result.attachmentCount,
+      ...result.sizes,
+      status: 201,
+      ipTag,
+      durationMs: Date.now() - startedAt,
+    });
+    return jsonOk(
+      {
+        status: "imported",
+        id: result.id,
+        collection: result.collection,
+        tags: result.tags,
+        attachmentCount: result.attachmentCount,
+      },
+      201,
+    );
   }
 
   // PUT /api/agents-enabled (Kill Switch)
