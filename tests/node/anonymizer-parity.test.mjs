@@ -13,7 +13,7 @@ function loadBrowserAnonymizer() {
   const match = /export const ANONYMIZER_JS = (".+");\s*$/s.exec(assetTs);
   assert.ok(match, "Could not extract ANONYMIZER_JS string literal");
   const scriptSource = JSON.parse(match[1]);
-  const sandbox = { window: {}, TextDecoder, TextEncoder };
+  const sandbox = { window: {}, TextDecoder, TextEncoder, URL };
   vm.runInNewContext(scriptSource, sandbox);
   assert.ok(sandbox.window.AgentGateAnonymizer, "window.AgentGateAnonymizer missing");
   return sandbox.window.AgentGateAnonymizer;
@@ -56,6 +56,7 @@ test("browser ANONYMIZER_JS matches Worker src/anonymizer.ts across CZ/SK/PL/URL
     "Sub [S](https://shop.cz/go?email=owner+alza%40example.com) and [P](https://shop.cz/go?phone=+420777123456).",
     "RČ 953015/1231, bad 950231/1234, slashless 9530151234, JWT eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcDEF123456_xyz.",
     "PESEL 90051212345 check or 04222912340 and sk_live_1234567890abcdef1234.",
+    "OTP [LI](https://www.linkedin.com/comm/jobs/view/4507054171/?otpToken=MGYxZTRkODQyNDU3) vs https://www.linkedin.com/comm/jobs/view/4507054171/.",
   ];
 
   for (const sample of samples) {

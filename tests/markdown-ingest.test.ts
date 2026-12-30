@@ -136,6 +136,34 @@ describe("htmlToMarkdown & hasRichHtmlStructure", () => {
     expect(md).toContain("| Widget | 120 € |");
   });
 
+  it("drops empty-label anchors, decodes &middot;/zero-width entities, and strips LinkedIn/email tracking params", () => {
+    const dirtyJobUrl =
+      "https://www.linkedin.com/comm/jobs/view/4507054171/?trackingId=abc%3D%3D&refId=def%3D%3D&lipi=urn%3Ali%3Apage%3Adigest&midToken=AQG2w7ILS_im5A&midSig=17mXG9hy&trk=eml-digest&trkEmail=eml-digest-null&eid=3mx1o1&otpToken=MGYxZTRkODQyNDU3&mkt_tok=xyz&_hsenc=p2AN";
+    const dirtySearchUrl =
+      "https://www.linkedin.com/comm/jobs/search-results/?keywords=ai+engineer&geoId=101164731&lang=en&lipi=urn%3Ali&midToken=AQG2w7ILS_im5A&otpToken=SECRETTOKEN1234";
+    const html = `
+      <a href="${dirtyJobUrl}"><img src="https://cdn.example/icon.png" alt=""></a>
+      <a href="${dirtyJobUrl}"><strong>Senior Engineer</strong></a>
+      <a href="${dirtyJobUrl}"><table><tr><td><span></span></td></tr></table></a>
+      <p>Acme &middot; Brno (Remote) &bull; 1&zwnj;000\u200B employees</p>
+      <p><a href="${dirtySearchUrl}">View jobs</a></p>
+      <p><a href="https://example.com/a?utm_source=x">https://example.com/a?utm_source=x</a></p>
+    `;
+    const md = htmlToMarkdown(html);
+    expect(md).toContain("[**Senior Engineer**](https://www.linkedin.com/comm/jobs/view/4507054171/)");
+    expect(md).toContain("Acme · Brno (Remote) • 1000 employees");
+    expect(md).not.toContain("&middot;");
+    expect(md).not.toContain("&zwnj;");
+    expect(md).not.toContain("\u200B");
+    expect(md).toContain("[View jobs](https://www.linkedin.com/comm/jobs/search-results/?keywords=ai+engineer&geoId=101164731&lang=en)");
+    expect(md).toContain("\nhttps://example.com/a");
+    for (const bad of ["lipi=", "midToken=", "midSig=", "otpToken=", "trk=", "trkEmail=", "trackingId=", "refId=", "eid=", "mkt_tok=", "_hsenc=", "utm_source="]) {
+      expect(md).not.toContain(bad);
+    }
+    const occurrences = md.match(/https:\/\/www\.linkedin\.com\/comm\/jobs\/view\/4507054171\//g) ?? [];
+    expect(occurrences.length).toBe(1);
+  });
+
   it("ignores linkified mailto links in hasRichHtmlStructure", () => {
     expect(hasRichHtmlStructure('<p>From: <a href="mailto:a@b.com">a@b.com</a></p>')).toBe(false);
     expect(hasRichHtmlStructure("<table><tr><td>a</td></tr></table>")).toBe(true);

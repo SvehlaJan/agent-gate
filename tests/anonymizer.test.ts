@@ -339,6 +339,32 @@ describe("anonymizer engine", () => {
     );
   });
 
+  it("scrubs URLs containing auth, OTP, or high-entropy token query params while preserving clean URLs", () => {
+    const profile = createEmptyProfile();
+    const input =
+      "[LI](https://www.linkedin.com/comm/jobs/view/4507054171/?otpToken=MGYxZTRkODQyNDU3OWYy) " +
+      "[Mid](https://www.linkedin.com/comm/feed/?midToken=AQG2w7ILS_im5A&midSig=17mXG9hy) " +
+      "Bare https://app.example/magic?access_token=abcd1234efgh5678 " +
+      "Magic https://app.example/login?magic_token=9876543210abcdef " +
+      "Generic https://app.example/dl?token=a1b2c3d4e5f6g7h8 " +
+      "Sig https://app.example/dl?sig=abcdefghijklmnopqrstuvwxyz " +
+      "Clean1 https://www.linkedin.com/comm/jobs/view/4507054171/ " +
+      "Clean2 https://shop.cz/order?id=42&keywords=ai+engineer&lang=en " +
+      "Clean3 https://example.com/x?token=short";
+    const res = anonymizeText(input, profile);
+    expect(res.text).toBe(
+      "[LI]([REDACTED_URL]) " +
+        "[Mid]([REDACTED_URL]) " +
+        "Bare [REDACTED_URL] " +
+        "Magic [REDACTED_URL] " +
+        "Generic [REDACTED_URL] " +
+        "Sig [REDACTED_URL] " +
+        "Clean1 https://www.linkedin.com/comm/jobs/view/4507054171/ " +
+        "Clean2 https://shop.cz/order?id=42&keywords=ai+engineer&lang=en " +
+        "Clean3 https://example.com/x?token=short",
+    );
+  });
+
   it("strips compact 2-digit E.164 country codes accurately without losing national digits", () => {
     const profile = createEmptyProfile();
     profile.owner.phones = ["+447700900123", "+4915123456789"];

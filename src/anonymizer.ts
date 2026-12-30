@@ -115,6 +115,94 @@ const GLOBAL_PL_NRB_RE =
 const BARE_URL_RE = /https?:\/\/[^\s<>)"']+/gi;
 const FATAL_UTF8_DECODER = new TextDecoder("utf-8", { fatal: true });
 
+const EXPLICIT_AUTH_URL_PARAMS = new Set([
+  "otptoken",
+  "otp_token",
+  "otp",
+  "midtoken",
+  "mid_token",
+  "midsig",
+  "mid_sig",
+  "access_token",
+  "accesstoken",
+  "refresh_token",
+  "refreshtoken",
+  "id_token",
+  "idtoken",
+  "auth_token",
+  "authtoken",
+  "login_token",
+  "logintoken",
+  "magic_token",
+  "magictoken",
+  "reset_token",
+  "resettoken",
+  "verify_token",
+  "verifytoken",
+  "session_token",
+  "sessiontoken",
+  "session_id",
+  "sessionid",
+  "api_key",
+  "apikey",
+  "x-api-key",
+  "client_secret",
+  "clientsecret",
+  "private_key",
+  "privatekey",
+  "password",
+  "passwd",
+  "passcode",
+  "x-amz-signature",
+  "x-amz-security-token",
+  "x-amz-credential",
+  "x-goog-signature",
+  "x-goog-credential",
+  "jwt",
+  "bearer",
+]);
+
+const BROAD_AUTH_URL_PARAMS = new Set([
+  "token",
+  "tok",
+  "auth",
+  "sig",
+  "signature",
+  "secret",
+  "key",
+  "ticket",
+  "nonce",
+  "hmac",
+  "code",
+]);
+
+const OPAQUE_TOKEN_VAL_RE = /^[A-Za-z0-9._~+/=-]+$/;
+
+function urlContainsAuthToken(rawUrl: string): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return false;
+  }
+  for (const [rawKey, rawVal] of parsed.searchParams.entries()) {
+    const key = rawKey.toLowerCase();
+    const val = rawVal.trim();
+    if (val.length < 8) continue;
+    if (EXPLICIT_AUTH_URL_PARAMS.has(key)) return true;
+    if (
+      BROAD_AUTH_URL_PARAMS.has(key) &&
+      val.length >= 16 &&
+      OPAQUE_TOKEN_VAL_RE.test(val)
+    ) {
+      if (val.length >= 24 || (/[A-Za-z]/.test(val) && /\d/.test(val))) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 const PESEL_WEIGHTS = [1, 3, 7, 9, 1, 3, 7, 9, 1, 3];
 
 export function createEmptyProfile(): AnonymizerProfileV1 {
@@ -1357,22 +1445,24 @@ export function anonymizeText(
   for (let i = 0; i < urlSpans.length; i++) {
     const us = urlSpans[i];
     const rawUrl = input.slice(us.start, us.end);
-    const decodedPreservePlus = safeDecodeUrlCopy(rawUrl, false);
-    let urlHits = collectNonUrlCandidates(decodedPreservePlus, profile, safeExtra);
-    let shouldScrub = false;
-    for (let j = 0; j < urlHits.length; j++) {
-      if (urlHits[j].priority >= 1) {
-        shouldScrub = true;
-        break;
-      }
-    }
-    if (!shouldScrub && rawUrl.indexOf("+") !== -1) {
-      const decodedPlusSpace = safeDecodeUrlCopy(rawUrl, true);
-      urlHits = collectNonUrlCandidates(decodedPlusSpace, profile, safeExtra);
+    let shouldScrub = urlContainsAuthToken(rawUrl);
+    if (!shouldScrub) {
+      const decodedPreservePlus = safeDecodeUrlCopy(rawUrl, false);
+      let urlHits = collectNonUrlCandidates(decodedPreservePlus, profile, safeExtra);
       for (let j = 0; j < urlHits.length; j++) {
         if (urlHits[j].priority >= 1) {
           shouldScrub = true;
           break;
+        }
+      }
+      if (!shouldScrub && rawUrl.indexOf("+") !== -1) {
+        const decodedPlusSpace = safeDecodeUrlCopy(rawUrl, true);
+        urlHits = collectNonUrlCandidates(decodedPlusSpace, profile, safeExtra);
+        for (let j = 0; j < urlHits.length; j++) {
+          if (urlHits[j].priority >= 1) {
+            shouldScrub = true;
+            break;
+          }
         }
       }
     }

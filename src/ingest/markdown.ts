@@ -28,12 +28,81 @@ const NAMED_ENTITIES: Readonly<Record<string, string>> = Object.freeze({
   rdquo: "”",
   times: "×",
   minus: "−",
+  middot: "·",
+  ensp: " ",
+  emsp: " ",
+  thinsp: " ",
+  zwnj: "",
+  zwj: "",
+  shy: "",
+  lrm: "",
+  rlm: "",
+  sbquo: "‚",
+  bdquo: "„",
+  lsaquo: "‹",
+  rsaquo: "›",
+  sect: "§",
+  deg: "°",
+  plusmn: "±",
+  pound: "£",
+  yen: "¥",
+  cent: "¢",
+  rarr: "→",
+  larr: "←",
+  uarr: "↑",
+  darr: "↓",
+  harr: "↔",
+  frac12: "½",
+  frac14: "¼",
+  frac34: "¾",
+  divide: "÷",
+  sup2: "²",
+  sup3: "³",
 });
 
 const ENTITY_RE = /&(?:([a-zA-Z]+)|#(\d+)|#x([0-9a-fA-F]+));/g;
+const ZERO_WIDTH_RE = /[\u00ad\u034f\u200b-\u200f\ufeff]/g;
 const RICH_HTML_RE = /<(?:table|h[1-6]|ul|ol)\b/i;
 const HIDDEN_STYLE_RE = /(?:display\s*:\s*none|visibility\s*:\s*hidden)/i;
-const TRACKING_PARAM_EXACT = new Set(["fbclid", "gclid", "mc_cid", "mc_eid"]);
+const TRACKING_PARAM_EXACT = new Set([
+  "fbclid",
+  "gclid",
+  "dclid",
+  "msclkid",
+  "yclid",
+  "twclid",
+  "mc_cid",
+  "mc_eid",
+  "mkt_tok",
+  "vero_id",
+  "vero_conv",
+  "hsctatracking",
+  "_hsenc",
+  "_hsmi",
+  "oly_enc_id",
+  "oly_anon_id",
+  "rb_clickid",
+  "s_cid",
+  "igshid",
+  "si",
+  "srsltid",
+  "wickedid",
+  "epik",
+  "spmailingid",
+  "spuserid",
+  "spjobid",
+  "spreportid",
+  // LinkedIn email click-tracking & one-time auth params
+  "lipi",
+  "midtoken",
+  "midsig",
+  "otptoken",
+  "trk",
+  "trkemail",
+  "trackingid",
+  "refid",
+  "eid",
+]);
 
 const VOID_TAGS = new Set([
   "area",
@@ -172,20 +241,22 @@ export type ToMarkdownFn = (doc: {
 }) => Promise<{ ok: true; data: string } | { ok: false; error: string }>;
 
 export function decodeHtmlEntitiesExpanded(input: string): string {
-  return input.replace(ENTITY_RE, (match, name, dec, hex) => {
-    if (name) {
-      const val = NAMED_ENTITIES[String(name).toLowerCase()];
-      return val !== undefined ? val : match;
-    }
-    if (dec || hex) {
-      const cp = dec ? Number.parseInt(dec, 10) : Number.parseInt(hex, 16);
-      if (Number.isInteger(cp) && cp >= 0x20 && cp <= 0x10ffff) {
-        return String.fromCodePoint(cp);
+  return input
+    .replace(ENTITY_RE, (match, name, dec, hex) => {
+      if (name) {
+        const val = NAMED_ENTITIES[String(name).toLowerCase()];
+        return val !== undefined ? val : match;
       }
-      return "";
-    }
-    return match;
-  });
+      if (dec || hex) {
+        const cp = dec ? Number.parseInt(dec, 10) : Number.parseInt(hex, 16);
+        if (Number.isInteger(cp) && cp >= 0x20 && cp <= 0x10ffff) {
+          return String.fromCodePoint(cp);
+        }
+        return "";
+      }
+      return match;
+    })
+    .replace(ZERO_WIDTH_RE, "");
 }
 
 function getFileExtension(filename: string): string {
@@ -280,9 +351,15 @@ function formatLink(label: string, rawHref: string | null): string {
     }
     return cleanLabel;
   }
-  if (!cleanLabel) return href;
+  if (!cleanLabel) return "";
   if (cleanLabel === href || cleanLabel.replace(/\/$/, "") === href.replace(/\/$/, "")) {
     return href;
+  }
+  if (/^https?:\/\//i.test(cleanLabel)) {
+    const cleanedLabel = sanitizeAndCleanHref(cleanLabel);
+    if (cleanedLabel && cleanedLabel.replace(/\/$/, "") === href.replace(/\/$/, "")) {
+      return href;
+    }
   }
   return `[${cleanLabel}](${href})`;
 }
