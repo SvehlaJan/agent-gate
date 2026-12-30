@@ -480,6 +480,42 @@ select.rc-btn {
   min-height: 0;
 }
 
+.rc-list-toolbar {
+  position: sticky;
+  top: -6px;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  margin: -6px -6px 6px -6px;
+  background: var(--shell);
+  border-bottom: 1px solid var(--border);
+  font-size: 0.74rem;
+  color: var(--muted);
+}
+
+.rc-select-all-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  cursor: pointer;
+  font-size: 0.74rem;
+  font-weight: 500;
+  color: var(--fg-2);
+  user-select: none;
+}
+
+.rc-select-all-label input[type="checkbox"] {
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  cursor: pointer;
+  accent-color: var(--accent);
+}
+
 .rc-inspector-pane {
   background: var(--pane);
   overflow-y: auto;
@@ -500,11 +536,24 @@ select.rc-btn {
   padding: 0 10px;
   border-radius: 6px;
   cursor: pointer;
+  user-select: none;
   transition: background-color 80ms ease;
 }
 
 .rc-row:hover {
   background: var(--hover);
+}
+
+.rc-row.selected {
+  background: var(--accent-soft);
+}
+
+.rc-row.selected:hover {
+  background: var(--accent-soft);
+}
+
+.rc-row.selected.active {
+  background: var(--accent-soft);
 }
 
 .rc-row.active {
@@ -529,8 +578,8 @@ select.rc-btn {
 }
 
 .rc-row input[type="checkbox"] {
-  width: 14px;
-  height: 14px;
+  width: 15px;
+  height: 15px;
   margin: 0;
   cursor: pointer;
   accent-color: var(--accent);

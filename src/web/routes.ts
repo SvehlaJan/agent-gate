@@ -255,6 +255,13 @@ const ITEMS_PAGE_BODY = `
 
     <div class="rc-split">
       <div id="list-pane" class="rc-list-pane">
+        <div id="list-toolbar" class="rc-list-toolbar">
+          <label class="rc-select-all-label">
+            <input id="select-all-cb" type="checkbox" aria-label="Select all visible items">
+            <span id="list-toolbar-count" class="rc-mono">0 items</span>
+          </label>
+          <span id="list-toolbar-note" class="rc-mono muted hidden"></span>
+        </div>
         <div id="items-container"></div>
         <div class="rc-list-footer">
           <button id="load-older-btn" type="button" class="hidden">Load older</button>
@@ -281,7 +288,8 @@ const ITEMS_PAGE_BODY = `
       </div>
       <div id="shortcut-hints" class="rc-hints">
         <span class="rc-hint"><kbd class="rc-kbd">j/k</kbd> Move</span>
-        <span class="rc-hint"><kbd class="rc-kbd">X</kbd> Select</span>
+        <span class="rc-hint"><kbd class="rc-kbd">X</kbd>/<kbd class="rc-kbd">⇧Click</kbd> Select</span>
+        <span class="rc-hint"><kbd class="rc-kbd">⌘A</kbd> All</span>
         <span class="rc-hint"><kbd class="rc-kbd">E</kbd> Edit</span>
         <span class="rc-hint"><kbd class="rc-kbd">R</kbd> Refresh</span>
         <span class="rc-hint"><kbd class="rc-kbd">P</kbd> Privacy</span>

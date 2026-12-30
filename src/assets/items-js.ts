@@ -29,6 +29,9 @@ export const ITEMS_JS = `(function () {
   var loadCancelBtn = document.getElementById("load-cancel-btn");
   var opsStatus = document.getElementById("ops-status");
 
+  var selectAllCb = document.getElementById("select-all-cb");
+  var listToolbarCount = document.getElementById("list-toolbar-count");
+  var listToolbarNote = document.getElementById("list-toolbar-note");
   var itemsContainer = document.getElementById("items-container");
   var loadOlderBtn = document.getElementById("load-older-btn");
   var inspectorContent = document.getElementById("inspector-content");
@@ -113,6 +116,7 @@ export const ITEMS_JS = `(function () {
   var loadedItems = [];
   var previewCache = new Map();
   var selectedIds = new Set();
+  var selectionAnchorId = null;
   var activeId = null;
   var nextBefore = null;
   var allLoaded = false;
@@ -279,6 +283,7 @@ export const ITEMS_JS = `(function () {
     loadedItems = [];
     previewCache.clear();
     selectedIds.clear();
+    selectionAnchorId = null;
     activeId = null;
     nextBefore = null;
     allLoaded = false;
@@ -715,10 +720,86 @@ export const ITEMS_JS = `(function () {
     }
   }
 
-  function renderBottomBar() {
+  function applyRangeSelection(visible, anchorId, targetId, shouldSelect) {
+    var aIdx = visible.findIndex(function (it) { return it.id === anchorId; });
+    var tIdx = visible.findIndex(function (it) { return it.id === targetId; });
+    if (aIdx === -1 || tIdx === -1) {
+      if (shouldSelect) selectedIds.add(targetId);
+      else selectedIds.delete(targetId);
+      return;
+    }
+    var lo = Math.min(aIdx, tIdx);
+    var hi = Math.max(aIdx, tIdx);
+    for (var i = lo; i <= hi; i++) {
+      if (shouldSelect) selectedIds.add(visible[i].id);
+      else selectedIds.delete(visible[i].id);
+    }
+  }
+
+  function toggleSelectAllVisible(visible) {
+    if (!visible.length) return;
+    var allVisibleSelected = visible.every(function (it) { return selectedIds.has(it.id); });
+    if (allVisibleSelected) {
+      for (var i = 0; i < visible.length; i++) {
+        selectedIds.delete(visible[i].id);
+      }
+      if (selectedIds.size === 0) selectionAnchorId = null;
+    } else {
+      for (var j = 0; j < visible.length; j++) {
+        selectedIds.add(visible[j].id);
+      }
+    }
+    confirmBulkDelete = false;
+    syncSelectionUi(visible);
+  }
+
+  function renderListToolbar(visible) {
+    var visibleSelected = 0;
+    for (var i = 0; i < visible.length; i++) {
+      if (selectedIds.has(visible[i].id)) visibleSelected++;
+    }
+    var hiddenSelected = Math.max(0, selectedIds.size - visibleSelected);
+
+    selectAllCb.disabled = visible.length === 0;
+    selectAllCb.checked = visible.length > 0 && visibleSelected === visible.length;
+    selectAllCb.indeterminate = visibleSelected > 0 && visibleSelected < visible.length;
+
+    if (selectedIds.size === 0) {
+      if (loadedItems.length > visible.length) {
+        listToolbarCount.textContent = visible.length + " of " + loadedItems.length + " loaded";
+      } else {
+        listToolbarCount.textContent = visible.length + (visible.length === 1 ? " item" : " items");
+      }
+    } else if (hiddenSelected > 0) {
+      listToolbarCount.textContent = selectedIds.size + " selected (" + visibleSelected + " visible)";
+    } else {
+      listToolbarCount.textContent = visibleSelected + " of " + visible.length + " selected";
+    }
+
+    if (hiddenSelected > 0) {
+      listToolbarNote.textContent = hiddenSelected + " outside filter";
+      listToolbarNote.classList.remove("hidden");
+    } else if (!allLoaded && visible.length > 0 && visibleSelected === visible.length) {
+      listToolbarNote.textContent = "Loaded items only";
+      listToolbarNote.classList.remove("hidden");
+    } else {
+      listToolbarNote.textContent = "";
+      listToolbarNote.classList.add("hidden");
+    }
+  }
+
+  function renderBottomBar(visibleOpt) {
     renderKillSwitch();
     if (selectedIds.size > 0) {
-      bulkCount.textContent = selectedIds.size + " selected";
+      var visible = visibleOpt || getFilteredItems();
+      var visibleSelected = 0;
+      for (var i = 0; i < visible.length; i++) {
+        if (selectedIds.has(visible[i].id)) visibleSelected++;
+      }
+      var hiddenSelected = Math.max(0, selectedIds.size - visibleSelected);
+      bulkCount.textContent = hiddenSelected > 0
+        ? selectedIds.size + " selected (" + hiddenSelected + " hidden)"
+        : selectedIds.size + " selected";
       bulkDelBtn.textContent = confirmBulkDelete
         ? "Confirm delete (" + selectedIds.size + ")"
         : "Delete (" + selectedIds.size + ")";
@@ -728,6 +809,28 @@ export const ITEMS_JS = `(function () {
       confirmBulkDelete = false;
       bulkBar.classList.add("hidden");
       shortcutHints.classList.remove("hidden");
+    }
+  }
+
+  function syncSelectionUi(visibleOpt) {
+    var visible = visibleOpt || getFilteredItems();
+    var rows = itemsContainer.querySelectorAll(".rc-row");
+    for (var i = 0; i < rows.length; i++) {
+      var row = rows[i];
+      var id = row.getAttribute("data-id");
+      var isSel = Boolean(id && selectedIds.has(id));
+      row.classList.toggle("selected", isSel);
+      var cb = row.querySelector('input[type="checkbox"]');
+      if (cb) cb.checked = isSel;
+    }
+    renderListToolbar(visible);
+    renderBottomBar(visible);
+  }
+
+  function scrollActiveRowIntoView() {
+    var activeRow = itemsContainer.querySelector(".rc-row.active");
+    if (activeRow && activeRow.scrollIntoView) {
+      activeRow.scrollIntoView({ block: "nearest" });
     }
   }
 
@@ -989,13 +1092,15 @@ export const ITEMS_JS = `(function () {
     renderTagChips();
     renderYearOptions();
     renderLoadAllButton();
-    renderBottomBar();
     sortToggleBtn.textContent = sortMode === "orig" ? "Orig ↓" : "Ing ↓";
 
     if (mobileInspectorOpen) itemsSection.classList.add("mobile-inspector-open");
     else itemsSection.classList.remove("mobile-inspector-open");
 
     var visible = getFilteredItems();
+    renderListToolbar(visible);
+    renderBottomBar(visible);
+
     if (visible.length > 0 && !visible.some(function (it) { return it.id === activeId; })) {
       activeId = visible[0].id;
     } else if (visible.length === 0) {
@@ -1015,22 +1120,32 @@ export const ITEMS_JS = `(function () {
 
     visible.forEach(function (item) {
       var row = document.createElement("div");
+      var isSel = selectedIds.has(item.id);
       row.className =
         "rc-row" +
         (item.collection === "vault" ? " vault" : "") +
+        (isSel ? " selected" : "") +
         (item.id === activeId ? " active" : "") +
         (item.decryptError ? " decrypt-error" : "");
+      row.setAttribute("data-id", item.id);
 
       var cb = document.createElement("input");
       cb.type = "checkbox";
-      cb.checked = selectedIds.has(item.id);
+      cb.checked = isSel;
       cb.setAttribute("aria-label", "Select item");
-      cb.addEventListener("click", function (ev) { ev.stopPropagation(); });
-      cb.addEventListener("change", function () {
+      cb.addEventListener("click", function (ev) {
+        ev.stopPropagation();
         confirmBulkDelete = false;
-        if (cb.checked) selectedIds.add(item.id);
-        else selectedIds.delete(item.id);
-        renderBottomBar();
+        var wantSelected = cb.checked;
+        var visibleNow = getFilteredItems();
+        if (ev.shiftKey && selectionAnchorId) {
+          applyRangeSelection(visibleNow, selectionAnchorId, item.id, wantSelected);
+        } else {
+          if (wantSelected) selectedIds.add(item.id);
+          else selectedIds.delete(item.id);
+        }
+        selectionAnchorId = item.id;
+        syncSelectionUi(visibleNow);
       });
 
       var dateSpan = document.createElement("span");
@@ -1083,9 +1198,33 @@ export const ITEMS_JS = `(function () {
       row.appendChild(subjSpan);
       row.appendChild(tagsWrap);
 
-      row.addEventListener("click", function () {
+      row.addEventListener("click", function (ev) {
+        if (ev.shiftKey) {
+          ev.preventDefault();
+          var sel = window.getSelection && window.getSelection();
+          if (sel && sel.removeAllRanges) sel.removeAllRanges();
+          confirmBulkDelete = false;
+          confirmDeleteId = null;
+          var visibleNow = getFilteredItems();
+          var anchor = selectionAnchorId || activeId || item.id;
+          applyRangeSelection(visibleNow, anchor, item.id, true);
+          selectionAnchorId = anchor;
+          activeId = item.id;
+          renderAll();
+          return;
+        }
+        if (ev.metaKey || ev.ctrlKey) {
+          ev.preventDefault();
+          confirmBulkDelete = false;
+          if (selectedIds.has(item.id)) selectedIds.delete(item.id);
+          else selectedIds.add(item.id);
+          selectionAnchorId = item.id;
+          syncSelectionUi(getFilteredItems());
+          return;
+        }
         confirmDeleteId = null;
         activeId = item.id;
+        selectionAnchorId = item.id;
         mobileInspectorOpen = true;
         renderAll();
       });
@@ -1302,6 +1441,7 @@ export const ITEMS_JS = `(function () {
       confirmDeleteId = null;
       previewCache.delete(item.id);
       selectedIds.delete(item.id);
+      if (selectionAnchorId === item.id) selectionAnchorId = null;
       loadedItems = loadedItems.filter(function (it) { return it.id !== item.id; });
       if (data.tagsSummary) normalizeTagsSummary(data.tagsSummary);
       if (activeId === item.id) {
@@ -1323,49 +1463,60 @@ export const ITEMS_JS = `(function () {
       setBanner(opsStatus, "Enter a tag name first.", "banner-warn");
       return;
     }
-    var ids = [];
-    selectedIds.forEach(function (id) { ids.push(id); });
+    var queue = [];
+    selectedIds.forEach(function (id) { queue.push(id); });
+    var totalUpdated = 0;
+    var totalSkipped = 0;
+    bulkAddBtn.disabled = true;
+    bulkRemBtn.disabled = true;
 
     try {
-      var body = { ids: ids };
-      if (mode === "add") body.add = [rawTag];
-      else body.remove = [rawTag];
+      while (queue.length > 0) {
+        var chunk = queue.splice(0, 100);
+        var body = { ids: chunk };
+        if (mode === "add") body.add = [rawTag];
+        else body.remove = [rawTag];
 
-      var res = await fetch("/api/items/bulk-tags", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: "Bearer " + sessionToken
-        },
-        body: JSON.stringify(body)
-      });
-      if (res.status === 401) {
-        promptReunlock("Session expired — unlock again to continue.");
-        return;
+        var res = await fetch("/api/items/bulk-tags", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: "Bearer " + sessionToken
+          },
+          body: JSON.stringify(body)
+        });
+        if (res.status === 401) {
+          promptReunlock("Session expired — unlock again to continue.");
+          return;
+        }
+        var data = await res.json().catch(function () { return {}; });
+        if (!res.ok) {
+          setBanner(opsStatus, data.error || "Bulk tag update failed.", "banner-err");
+          return;
+        }
+        if (data.tagsSummary) normalizeTagsSummary(data.tagsSummary);
+        var updatedSet = new Set(data.updatedIds || []);
+        loadedItems.forEach(function (it) {
+          if (!updatedSet.has(it.id)) return;
+          var next = (it.tags || []).filter(function (t) { return mode === "add" || t !== rawTag; });
+          if (mode === "add" && next.indexOf(rawTag) === -1) next.push(rawTag);
+          it.tags = next;
+        });
+        totalUpdated += updatedSet.size;
+        totalSkipped += (data.skippedMaxTagsIds || []).length;
       }
-      var data = await res.json().catch(function () { return {}; });
-      if (!res.ok) {
-        setBanner(opsStatus, data.error || "Bulk tag update failed.", "banner-err");
-        return;
-      }
-      if (data.tagsSummary) normalizeTagsSummary(data.tagsSummary);
-      var updatedSet = new Set(data.updatedIds || []);
-      loadedItems.forEach(function (it) {
-        if (!updatedSet.has(it.id)) return;
-        var next = (it.tags || []).filter(function (t) { return mode === "add" || t !== rawTag; });
-        if (mode === "add" && next.indexOf(rawTag) === -1) next.push(rawTag);
-        it.tags = next;
-      });
-      var skipped = (data.skippedMaxTagsIds || []).length;
       setBanner(
         opsStatus,
-        "Updated " + updatedSet.size + " item(s)" + (skipped > 0 ? " (" + skipped + " skipped: max 5 tags)" : "") + ".",
+        "Updated " + totalUpdated + " item(s)" + (totalSkipped > 0 ? " (" + totalSkipped + " skipped: max 5 tags)" : "") + ".",
         "banner-ok"
       );
       bulkTagInput.value = "";
       renderAll();
     } catch (err) {
       setBanner(opsStatus, "Network error: " + ((err && err.message) || "unknown"), "banner-err");
+    } finally {
+      bulkAddBtn.disabled = false;
+      bulkRemBtn.disabled = false;
     }
   }
 
@@ -1406,6 +1557,7 @@ export const ITEMS_JS = `(function () {
         var delSet = new Set(data.deletedIds || []);
         delSet.forEach(function (id) {
           selectedIds.delete(id);
+          if (selectionAnchorId === id) selectionAnchorId = null;
           previewCache.delete(id);
         });
         loadedItems = loadedItems.filter(function (it) { return !delSet.has(it.id); });
@@ -1651,6 +1803,7 @@ export const ITEMS_JS = `(function () {
       nextBefore = null;
       previewCache.clear();
       selectedIds.clear();
+      selectionAnchorId = null;
       confirmBulkDelete = false;
       confirmDeleteId = null;
       var ok = await fetchItemsPage({
@@ -2083,6 +2236,7 @@ export const ITEMS_JS = `(function () {
       nextBefore = null;
       previewCache.clear();
       selectedIds.clear();
+      selectionAnchorId = null;
       confirmBulkDelete = false;
       var ok = await fetchItemsPage({
         collection: activeCollection,
@@ -2244,13 +2398,17 @@ export const ITEMS_JS = `(function () {
     mobileInspectorOpen = false;
     itemsSection.classList.remove("mobile-inspector-open");
   });
+  selectAllCb.addEventListener("change", function () {
+    toggleSelectAllVisible(getFilteredItems());
+  });
   bulkAddBtn.addEventListener("click", function () { runBulkTags("add"); });
   bulkRemBtn.addEventListener("click", function () { runBulkTags("remove"); });
   bulkDelBtn.addEventListener("click", runBulkDelete);
   bulkClearBtn.addEventListener("click", function () {
     selectedIds.clear();
+    selectionAnchorId = null;
     confirmBulkDelete = false;
-    renderAll();
+    syncSelectionUi(getFilteredItems());
   });
   editCancelBtn.addEventListener("click", closeEditModal);
   editModalScrim.addEventListener("click", function (ev) {
@@ -2277,15 +2435,51 @@ export const ITEMS_JS = `(function () {
       } else if (mobileInspectorOpen) {
         mobileInspectorOpen = false;
         itemsSection.classList.remove("mobile-inspector-open");
+      } else if (selectedIds.size > 0) {
+        selectedIds.clear();
+        selectionAnchorId = null;
+        confirmBulkDelete = false;
+        syncSelectionUi(getFilteredItems());
       }
       return;
     }
     if (inInput || !editModalScrim.classList.contains("hidden") || !privacyModalScrim.classList.contains("hidden") || !importModalScrim.classList.contains("hidden")) return;
+    if ((ev.metaKey || ev.ctrlKey) && !ev.altKey && (ev.key === "a" || ev.key === "A")) {
+      var visAll = getFilteredItems();
+      if (!visAll.length) return;
+      ev.preventDefault();
+      toggleSelectAllVisible(visAll);
+      return;
+    }
     if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
 
     var visible = getFilteredItems();
     var idx = visible.findIndex(function (it) { return it.id === activeId; });
-    if (ev.key === "/") {
+    if (ev.shiftKey && (ev.key === "ArrowDown" || ev.key === "J" || ev.key === "j")) {
+      if (!visible.length) return;
+      ev.preventDefault();
+      var nextDown = idx < 0 ? 0 : Math.min(visible.length - 1, idx + 1);
+      if (activeId) selectedIds.add(activeId);
+      selectedIds.add(visible[nextDown].id);
+      if (!selectionAnchorId && activeId) selectionAnchorId = activeId;
+      activeId = visible[nextDown].id;
+      confirmBulkDelete = false;
+      confirmDeleteId = null;
+      renderAll();
+      scrollActiveRowIntoView();
+    } else if (ev.shiftKey && (ev.key === "ArrowUp" || ev.key === "K" || ev.key === "k")) {
+      if (!visible.length) return;
+      ev.preventDefault();
+      var nextUp = idx < 0 ? 0 : Math.max(0, idx - 1);
+      if (activeId) selectedIds.add(activeId);
+      selectedIds.add(visible[nextUp].id);
+      if (!selectionAnchorId && activeId) selectionAnchorId = activeId;
+      activeId = visible[nextUp].id;
+      confirmBulkDelete = false;
+      confirmDeleteId = null;
+      renderAll();
+      scrollActiveRowIntoView();
+    } else if (ev.key === "/") {
       ev.preventDefault();
       searchInput.focus();
     } else if (ev.key === "j" || ev.key === "ArrowDown") {
@@ -2294,19 +2488,22 @@ export const ITEMS_JS = `(function () {
       activeId = visible[(idx + 1) % visible.length].id;
       confirmDeleteId = null;
       renderAll();
+      scrollActiveRowIntoView();
     } else if (ev.key === "k" || ev.key === "ArrowUp") {
       if (!visible.length) return;
       ev.preventDefault();
       activeId = visible[(idx - 1 + visible.length) % visible.length].id;
       confirmDeleteId = null;
       renderAll();
+      scrollActiveRowIntoView();
     } else if (ev.key === "x") {
       if (!activeId) return;
       ev.preventDefault();
       confirmBulkDelete = false;
       if (selectedIds.has(activeId)) selectedIds.delete(activeId);
       else selectedIds.add(activeId);
-      renderAll();
+      selectionAnchorId = activeId;
+      syncSelectionUi(visible);
     } else if (ev.key === "e") {
       if (!activeId) return;
       ev.preventDefault();

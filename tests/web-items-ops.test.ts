@@ -269,8 +269,30 @@ describe("Phase 3: /items page, delete-blobs-first, Kill Switch, and throttled 5
     expect(html).toContain('id="inspector-pane"');
     expect(html).toContain('id="mobile-back-btn"');
     expect(html).toContain('id="bulk-bar"');
+    expect(html).toContain('id="list-toolbar"');
+    expect(html).toContain('id="select-all-cb"');
+    expect(html).toContain('id="list-toolbar-count"');
+    expect(html).toContain('id="list-toolbar-note"');
     expect(html).toContain('id="edit-modal-scrim"');
     expect(html).toContain('id="lock-btn"');
+    expect(html).not.toMatch(/<script(?![^>]*\bsrc=)[^>]*>/i);
+
+    const itemsJsRes = await worker.fetch(new Request(`${PUBLIC_ORIGIN}/assets/items.js`), testEnv, makeCtx());
+    expect(itemsJsRes.status).toBe(200);
+    const itemsJs = await itemsJsRes.text();
+    expect(() => new Function(itemsJs)).not.toThrow();
+    expect(itemsJs).toContain("select-all-cb");
+    expect(itemsJs).toContain("applyRangeSelection");
+    expect(itemsJs).toContain("toggleSelectAllVisible");
+    expect(itemsJs).toContain("syncSelectionUi");
+    expect(itemsJs).toContain("selectionAnchorId");
+    expect(itemsJs).toContain("queue.splice(0, 100)");
+
+    const cssRes = await worker.fetch(new Request(`${PUBLIC_ORIGIN}/assets/app.css`), testEnv, makeCtx());
+    expect(cssRes.status).toBe(200);
+    const css = await cssRes.text();
+    expect(css).toContain(".rc-list-toolbar");
+    expect(css).toContain(".rc-row.selected");
 
     // Unauthenticated -> 401
     expect((await worker.fetch(new Request(`${PUBLIC_ORIGIN}/api/items`), testEnv, makeCtx())).status).toBe(401);
