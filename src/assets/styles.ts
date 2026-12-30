@@ -451,6 +451,7 @@ select.rc-btn {
 }
 
 .rc-progress-track {
+  position: relative;
   flex: 1;
   height: 5px;
   border-radius: 999px;
@@ -463,6 +464,87 @@ select.rc-btn {
   background: var(--accent);
   width: 0%;
   transition: width 120ms ease;
+}
+
+.rc-progress-fill.danger {
+  background: var(--danger);
+}
+
+.rc-progress-fill.ok {
+  background: var(--ok);
+}
+
+.rc-progress-fill.warn {
+  background: var(--warn);
+}
+
+.rc-progress-fill.active {
+  background-image: linear-gradient(
+    135deg,
+    rgba(255, 255, 255, 0.2) 25%,
+    transparent 25%,
+    transparent 50%,
+    rgba(255, 255, 255, 0.2) 50%,
+    rgba(255, 255, 255, 0.2) 75%,
+    transparent 75%,
+    transparent
+  );
+  background-size: 16px 16px;
+  animation: rc-stripes 600ms linear infinite;
+}
+
+.rc-progress-fill.indeterminate {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 35% !important;
+  animation: rc-indeterminate 1.2s ease-in-out infinite;
+}
+
+.rc-spinner {
+  width: 12px;
+  height: 12px;
+  border: 2px solid var(--border-strong);
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  animation: rc-spin 700ms linear infinite;
+  flex-shrink: 0;
+}
+
+.rc-spinner.danger {
+  border-top-color: var(--danger);
+}
+
+@keyframes rc-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes rc-indeterminate {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(300%);
+  }
+}
+
+@keyframes rc-stripes {
+  from {
+    background-position: 0 0;
+  }
+  to {
+    background-position: 16px 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rc-spinner,
+  .rc-progress-fill.active,
+  .rc-progress-fill.indeterminate {
+    animation: none;
+  }
 }
 
 /* 54/46 Master-Detail Split */
@@ -973,6 +1055,24 @@ select.rc-btn {
   border-color: var(--warn);
 }
 
+.badge-ok {
+  background: var(--ok-bg);
+  color: var(--ok-fg);
+  border-color: var(--ok);
+}
+
+.badge-warn {
+  background: var(--warn-bg);
+  color: var(--warn-fg);
+  border-color: var(--warn);
+}
+
+.badge-err {
+  background: var(--danger-bg);
+  color: var(--danger-fg);
+  border-color: var(--danger);
+}
+
 .preview-box {
   margin-top: 10px;
   padding: 10px;
@@ -1143,6 +1243,23 @@ select.rc-btn {
   color: var(--fg-2);
 }
 
+.rc-import-progress-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.rc-import-current {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.76rem;
+  color: var(--fg);
+}
+
 .rc-import-reauth {
   border: 1px solid var(--warn);
   border-radius: 8px;
@@ -1191,6 +1308,10 @@ select.rc-btn {
 
 .rc-import-warn {
   color: var(--warn-fg);
+}
+
+.rc-import-dup {
+  color: var(--muted);
 }
 
 /* Privacy / Anonymizer modal */

@@ -473,6 +473,12 @@ export interface ItemsDeleteInfoResult {
   missingIds: string[];
 }
 
+export interface DeleteItemsResult {
+  deletedIds: string[];
+  missingIds: string[];
+  tagsSummary: TagsListResult;
+}
+
 export interface InboxBodyPreview {
   id: string;
   collection: "inbox";

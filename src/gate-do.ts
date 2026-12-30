@@ -13,6 +13,7 @@ import type {
   CanonicalItem,
   Collection,
   CommitReleaseInput,
+  DeleteItemsResult,
   DownloadTokenMeta,
   DownloadableSpec,
   Env,
@@ -2212,6 +2213,41 @@ export class GateDO extends DurableObject<Env> {
     };
   }
 
+  private purgeLiveRamForDeletedIds(deletedIds: Set<string>): void {
+    for (const [token, entry] of this.downloadTokens) {
+      if (deletedIds.has(entry.itemId)) {
+        this.downloadTokens.delete(token);
+        entry.itemKey?.fill(0);
+        entry.cancelKeepalive();
+      }
+    }
+    for (const [requestId, entry] of [...this.releases.entries()]) {
+      let removedAny = false;
+      const keptItems: ReleaseItemEntry[] = [];
+      for (const it of entry.items) {
+        if (deletedIds.has(it.id)) {
+          it.itemKeyRaw?.fill(0);
+          removedAny = true;
+        } else {
+          keptItems.push(it);
+        }
+      }
+      if (removedAny) {
+        entry.items = keptItems;
+        for (const id of deletedIds) {
+          entry.mintedDownloadUrls.delete(id);
+        }
+        if (entry.items.length === 0) {
+          this.disposeRelease(requestId, entry);
+          this.ctx.storage.sql.exec(
+            "DELETE FROM access_requests WHERE request_id = ?",
+            requestId,
+          );
+        }
+      }
+    }
+  }
+
   /**
    * Atomically deletes item_bodies + items rows (called only AFTER BlobStore deletes succeed),
    * and immediately purges any live RAM download tokens or releases referencing this item.
@@ -2235,37 +2271,48 @@ export class GateDO extends DurableObject<Env> {
       deleted = true;
     });
     if (deleted) {
-      for (const [token, entry] of this.downloadTokens) {
-        if (entry.itemId === itemId) {
-          this.downloadTokens.delete(token);
-          entry.itemKey?.fill(0);
-          entry.cancelKeepalive();
-        }
-      }
-      for (const [requestId, entry] of [...this.releases.entries()]) {
-        let removedAny = false;
-        const keptItems: ReleaseItemEntry[] = [];
-        for (const it of entry.items) {
-          if (it.id === itemId) {
-            it.itemKeyRaw?.fill(0);
-            removedAny = true;
-          } else {
-            keptItems.push(it);
-          }
-        }
-        if (removedAny) {
-          entry.items = keptItems;
-          entry.mintedDownloadUrls.delete(itemId);
-          if (entry.items.length === 0) {
-            this.disposeRelease(requestId, entry);
-            this.ctx.storage.sql.exec(
-              "DELETE FROM access_requests WHERE request_id = ?",
-              requestId,
-            );
-          }
-        }
-      }
+      this.purgeLiveRamForDeletedIds(new Set([itemId]));
     }
     return deleted;
+  }
+
+  /**
+   * Batched atomic delete of item_bodies + items rows (called only AFTER BlobStore deletes succeed),
+   * purging live RAM download tokens/releases and returning fresh tagsSummary in 1 DO RPC.
+   */
+  async deleteItems(itemIds: string[]): Promise<DeleteItemsResult> {
+    this.cleanup();
+    const deletedIds: string[] = [];
+    const missingIds: string[] = [];
+    if (itemIds.length > 0) {
+      this.ctx.storage.transactionSync(() => {
+        for (const id of itemIds) {
+          const exists = this.ctx.storage.sql
+            .exec<{ hit: number }>(
+              "SELECT 1 AS hit FROM items WHERE id = ? LIMIT 1",
+              id,
+            )
+            .toArray();
+          if (exists.length === 0) {
+            missingIds.push(id);
+            continue;
+          }
+          this.ctx.storage.sql.exec(
+            "DELETE FROM item_bodies WHERE item_id = ?",
+            id,
+          );
+          this.ctx.storage.sql.exec("DELETE FROM items WHERE id = ?", id);
+          deletedIds.push(id);
+        }
+      });
+      if (deletedIds.length > 0) {
+        this.purgeLiveRamForDeletedIds(new Set(deletedIds));
+      }
+    }
+    return {
+      deletedIds,
+      missingIds,
+      tagsSummary: this.computeTagsListSync(),
+    };
   }
 }

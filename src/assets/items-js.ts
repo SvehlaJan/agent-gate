@@ -27,6 +27,12 @@ export const ITEMS_JS = `(function () {
   var loadProgressLabel = document.getElementById("load-progress-label");
   var loadProgressFill = document.getElementById("load-progress-fill");
   var loadCancelBtn = document.getElementById("load-cancel-btn");
+  var bulkProgress = document.getElementById("bulk-progress");
+  var bulkProgressSpinner = document.getElementById("bulk-progress-spinner");
+  var bulkProgressLabel = document.getElementById("bulk-progress-label");
+  var bulkProgressFill = document.getElementById("bulk-progress-fill");
+  var bulkProgressPct = document.getElementById("bulk-progress-pct");
+  var bulkCancelBtn = document.getElementById("bulk-cancel-btn");
   var opsStatus = document.getElementById("ops-status");
 
   var selectAllCb = document.getElementById("select-all-cb");
@@ -74,6 +80,9 @@ export const ITEMS_JS = `(function () {
   var importFolderInput = document.getElementById("import-folder-input");
   var importQueueSummary = document.getElementById("import-queue-summary");
   var importProgressWrap = document.getElementById("import-progress-wrap");
+  var importSpinner = document.getElementById("import-spinner");
+  var importCurrentFile = document.getElementById("import-current-file");
+  var importProgressPct = document.getElementById("import-progress-pct");
   var importProgressLabel = document.getElementById("import-progress-label");
   var importProgressFill = document.getElementById("import-progress-fill");
   var importReauthPanel = document.getElementById("import-reauth-panel");
@@ -123,6 +132,11 @@ export const ITEMS_JS = `(function () {
   var loadingAll = false;
   var refreshing = false;
   var cancelLoadAll = false;
+  var bulkBusy = false;
+  var bulkMode = "";
+  var bulkCancelRequested = false;
+  var bulkDoneCount = 0;
+  var bulkTotalCount = 0;
 
   var activeCollection = "";
   var activeTag = "";
@@ -264,6 +278,17 @@ export const ITEMS_JS = `(function () {
     refreshing = false;
     refreshBtn.disabled = false;
     refreshBtn.textContent = "Refresh";
+    bulkCancelRequested = true;
+    bulkBusy = false;
+    bulkMode = "";
+    bulkDoneCount = 0;
+    bulkTotalCount = 0;
+    bulkProgress.classList.add("hidden");
+    bulkProgressFill.className = "rc-progress-fill";
+    bulkProgressFill.style.width = "0%";
+    bulkProgressPct.textContent = "";
+    bulkCancelBtn.disabled = false;
+    bulkCancelBtn.textContent = "Cancel";
     importQueue = [];
     importIgnoredCount = 0;
     importIndex = 0;
@@ -272,6 +297,11 @@ export const ITEMS_JS = `(function () {
     importFailedCount = 0;
     importRefreshNeeded = false;
     importReauthPass.value = "";
+    importCurrentFile.textContent = "";
+    importProgressPct.textContent = "0%";
+    importSpinner.classList.add("hidden");
+    importProgressFill.className = "rc-progress-fill";
+    importProgressFill.style.width = "0%";
     clearChildren(importFailuresEl);
     importFailuresEl.classList.add("hidden");
     importReauthPanel.classList.add("hidden");
@@ -800,9 +830,14 @@ export const ITEMS_JS = `(function () {
       bulkCount.textContent = hiddenSelected > 0
         ? selectedIds.size + " selected (" + hiddenSelected + " hidden)"
         : selectedIds.size + " selected";
-      bulkDelBtn.textContent = confirmBulkDelete
-        ? "Confirm delete (" + selectedIds.size + ")"
-        : "Delete (" + selectedIds.size + ")";
+      if (bulkBusy && bulkMode === "delete") {
+        bulkDelBtn.textContent = "Deleting " + bulkDoneCount + "/" + bulkTotalCount + "…";
+      } else {
+        bulkDelBtn.textContent = confirmBulkDelete
+          ? "Confirm delete (" + selectedIds.size + ")"
+          : "Delete (" + selectedIds.size + ")";
+      }
+      setBulkControlsDisabled(bulkBusy);
       bulkBar.classList.remove("hidden");
       shortcutHints.classList.add("hidden");
     } else {
@@ -992,6 +1027,57 @@ export const ITEMS_JS = `(function () {
     }
   }
 
+  function renderBulkProgress(opts) {
+    var total = opts.total || 0;
+    var done = Math.min(opts.done || 0, total);
+    var isDelete = opts.mode === "delete";
+    var running = Boolean(opts.running);
+    bulkProgressSpinner.className = isDelete ? "rc-spinner danger" : "rc-spinner";
+    if (running) bulkProgressSpinner.classList.remove("hidden");
+    else bulkProgressSpinner.classList.add("hidden");
+    bulkProgressLabel.textContent = opts.label || "";
+    var pct = total > 0 ? Math.round((done / total) * 100) : 0;
+    bulkProgressPct.textContent = done > 0 ? pct + "%" : "";
+    var fillClasses = "rc-progress-fill" + (isDelete ? " danger" : "");
+    if (running && done === 0) {
+      fillClasses += " indeterminate";
+      bulkProgressFill.style.width = "";
+    } else {
+      if (running && done < total) fillClasses += " active";
+      bulkProgressFill.style.width = pct + "%";
+    }
+    bulkProgressFill.className = fillClasses;
+    bulkCancelBtn.disabled = bulkCancelRequested || !running;
+    bulkCancelBtn.textContent = bulkCancelRequested ? "Cancelling…" : "Cancel";
+    bulkProgress.classList.remove("hidden");
+  }
+
+  function hideBulkProgress() {
+    bulkProgress.classList.add("hidden");
+    bulkProgressFill.className = "rc-progress-fill";
+    bulkProgressFill.style.width = "0%";
+    bulkProgressPct.textContent = "";
+    bulkCancelBtn.disabled = false;
+    bulkCancelBtn.textContent = "Cancel";
+  }
+
+  function setBulkControlsDisabled(disabled) {
+    bulkTagInput.disabled = disabled;
+    bulkAddBtn.disabled = disabled;
+    bulkRemBtn.disabled = disabled;
+    bulkDelBtn.disabled = disabled;
+    bulkClearBtn.disabled = disabled;
+    refreshBtn.disabled = disabled || refreshing;
+    if (disabled) {
+      loadAllBtn.disabled = true;
+    } else {
+      renderLoadAllButton();
+    }
+    if (disabled) {
+      selectAllCb.disabled = true;
+    }
+  }
+
   function scheduleInspectorLoad(item) {
     cancelPendingInspector();
     if (!item) {
@@ -1005,6 +1091,10 @@ export const ITEMS_JS = `(function () {
     var cached = previewCache.get(item.id);
     if (cached) {
       renderInspector(item, cached);
+      return;
+    }
+    if (bulkBusy) {
+      renderInspector(item, { loading: true });
       return;
     }
     renderInspector(item, { loading: true });
@@ -1413,6 +1503,7 @@ export const ITEMS_JS = `(function () {
   }
 
   async function deleteSingleItem(item, btn) {
+    if (bulkBusy) return;
     if (confirmDeleteId !== item.id) {
       confirmDeleteId = item.id;
       renderInspector(item, previewCache.get(item.id) || { loading: false });
@@ -1457,7 +1548,7 @@ export const ITEMS_JS = `(function () {
   }
 
   async function runBulkTags(mode) {
-    if (!sessionToken || selectedIds.size === 0) return;
+    if (!sessionToken || selectedIds.size === 0 || bulkBusy) return;
     var rawTag = (bulkTagInput.value || "").trim().toLowerCase();
     if (!rawTag) {
       setBanner(opsStatus, "Enter a tag name first.", "banner-warn");
@@ -1465,13 +1556,27 @@ export const ITEMS_JS = `(function () {
     }
     var queue = [];
     selectedIds.forEach(function (id) { queue.push(id); });
+    var totalRequested = queue.length;
+    var totalProcessed = 0;
     var totalUpdated = 0;
     var totalSkipped = 0;
-    bulkAddBtn.disabled = true;
-    bulkRemBtn.disabled = true;
+    bulkBusy = true;
+    bulkMode = "tags";
+    bulkCancelRequested = false;
+    bulkDoneCount = 0;
+    bulkTotalCount = totalRequested;
+    hideBanner(opsStatus);
+    setBulkControlsDisabled(true);
+    renderBulkProgress({
+      label: "Tagging 0 / " + totalRequested + " item" + (totalRequested === 1 ? "" : "s") + "…",
+      done: 0,
+      total: totalRequested,
+      mode: "tags",
+      running: true
+    });
 
     try {
-      while (queue.length > 0) {
+      while (queue.length > 0 && !bulkCancelRequested) {
         var chunk = queue.splice(0, 100);
         var body = { ids: chunk };
         if (mode === "add") body.add = [rawTag];
@@ -1504,24 +1609,47 @@ export const ITEMS_JS = `(function () {
         });
         totalUpdated += updatedSet.size;
         totalSkipped += (data.skippedMaxTagsIds || []).length;
+        totalProcessed = Math.min(totalRequested, totalProcessed + chunk.length);
+        bulkDoneCount = totalProcessed;
+        renderBulkProgress({
+          label: "Tagging " + totalProcessed + " / " + totalRequested + " item" + (totalRequested === 1 ? "" : "s") + "…",
+          done: totalProcessed,
+          total: totalRequested,
+          mode: "tags",
+          running: true
+        });
+        renderAll();
       }
-      setBanner(
-        opsStatus,
-        "Updated " + totalUpdated + " item(s)" + (totalSkipped > 0 ? " (" + totalSkipped + " skipped: max 5 tags)" : "") + ".",
-        "banner-ok"
-      );
-      bulkTagInput.value = "";
-      renderAll();
+      if (bulkCancelRequested) {
+        setBanner(
+          opsStatus,
+          "Cancelled: updated " + totalUpdated + " of " + totalRequested + " item(s)" + (totalSkipped > 0 ? " (" + totalSkipped + " skipped: max 5 tags)" : "") + ".",
+          "banner-warn"
+        );
+      } else {
+        setBanner(
+          opsStatus,
+          "Updated " + totalUpdated + " item(s)" + (totalSkipped > 0 ? " (" + totalSkipped + " skipped: max 5 tags)" : "") + ".",
+          "banner-ok"
+        );
+        bulkTagInput.value = "";
+      }
     } catch (err) {
       setBanner(opsStatus, "Network error: " + ((err && err.message) || "unknown"), "banner-err");
     } finally {
-      bulkAddBtn.disabled = false;
-      bulkRemBtn.disabled = false;
+      bulkBusy = false;
+      bulkMode = "";
+      bulkCancelRequested = false;
+      bulkDoneCount = 0;
+      bulkTotalCount = 0;
+      hideBulkProgress();
+      setBulkControlsDisabled(false);
+      renderAll();
     }
   }
 
   async function runBulkDelete() {
-    if (!sessionToken || selectedIds.size === 0) return;
+    if (!sessionToken || selectedIds.size === 0 || bulkBusy) return;
     if (!confirmBulkDelete) {
       confirmBulkDelete = true;
       renderBottomBar();
@@ -1529,12 +1657,28 @@ export const ITEMS_JS = `(function () {
     }
     var queue = [];
     selectedIds.forEach(function (id) { queue.push(id); });
+    var totalRequested = queue.length;
     var totalDeleted = 0;
     var totalFailed = 0;
-    bulkDelBtn.disabled = true;
+    var totalMissing = 0;
+    bulkBusy = true;
+    bulkMode = "delete";
+    bulkCancelRequested = false;
+    bulkDoneCount = 0;
+    bulkTotalCount = totalRequested;
+    hideBanner(opsStatus);
+    setBulkControlsDisabled(true);
+    bulkDelBtn.textContent = "Deleting 0/" + totalRequested + "…";
+    renderBulkProgress({
+      label: "Deleting 0 / " + totalRequested + " item" + (totalRequested === 1 ? "" : "s") + "…",
+      done: 0,
+      total: totalRequested,
+      mode: "delete",
+      running: true
+    });
 
     try {
-      while (queue.length > 0) {
+      while (queue.length > 0 && !bulkCancelRequested) {
         var chunk = queue.splice(0, 25);
         var res = await fetch("/api/items/bulk-delete", {
           method: "POST",
@@ -1555,29 +1699,66 @@ export const ITEMS_JS = `(function () {
         }
         if (data.tagsSummary) normalizeTagsSummary(data.tagsSummary);
         var delSet = new Set(data.deletedIds || []);
+        var missingSet = new Set(data.missingIds || []);
         delSet.forEach(function (id) {
           selectedIds.delete(id);
           if (selectionAnchorId === id) selectionAnchorId = null;
+          if (activeId === id) activeId = null;
           previewCache.delete(id);
         });
-        loadedItems = loadedItems.filter(function (it) { return !delSet.has(it.id); });
+        missingSet.forEach(function (id) {
+          selectedIds.delete(id);
+          if (selectionAnchorId === id) selectionAnchorId = null;
+          if (activeId === id) activeId = null;
+          previewCache.delete(id);
+        });
+        loadedItems = loadedItems.filter(function (it) {
+          return !delSet.has(it.id) && !missingSet.has(it.id);
+        });
         totalDeleted += delSet.size;
+        totalMissing += missingSet.size;
         totalFailed += (data.failedIds || []).length;
         if (Array.isArray(data.deferredIds) && data.deferredIds.length > 0) {
           queue = data.deferredIds.concat(queue);
         }
+        bulkDoneCount = Math.min(totalRequested, totalDeleted + totalFailed + totalMissing);
+        var progLabel = "Deleting " + bulkDoneCount + " / " + totalRequested + " item" + (totalRequested === 1 ? "" : "s") + "…";
+        if (totalFailed > 0) progLabel += " (" + totalFailed + " failed)";
+        renderBulkProgress({
+          label: progLabel,
+          done: bulkDoneCount,
+          total: totalRequested,
+          mode: "delete",
+          running: true
+        });
+        bulkDelBtn.textContent = "Deleting " + bulkDoneCount + "/" + totalRequested + "…";
+        renderAll();
       }
-      confirmBulkDelete = false;
-      setBanner(
-        opsStatus,
-        "Deleted " + totalDeleted + " item(s)" + (totalFailed > 0 ? " (" + totalFailed + " failed — kept intact)" : "") + ".",
-        totalFailed > 0 ? "banner-warn" : "banner-ok"
-      );
-      renderAll();
+      if (bulkCancelRequested) {
+        setBanner(
+          opsStatus,
+          "Cancelled: deleted " + totalDeleted + " of " + totalRequested + " item(s)" + (totalFailed > 0 ? " (" + totalFailed + " failed — kept intact)" : "") + ".",
+          "banner-warn"
+        );
+      } else {
+        setBanner(
+          opsStatus,
+          "Deleted " + totalDeleted + " item(s)" + (totalFailed > 0 ? " (" + totalFailed + " failed — kept intact)" : "") + ".",
+          totalFailed > 0 ? "banner-warn" : "banner-ok"
+        );
+      }
     } catch (err) {
       setBanner(opsStatus, "Network error: " + ((err && err.message) || "unknown"), "banner-err");
     } finally {
-      bulkDelBtn.disabled = false;
+      bulkBusy = false;
+      bulkMode = "";
+      bulkCancelRequested = false;
+      bulkDoneCount = 0;
+      bulkTotalCount = 0;
+      confirmBulkDelete = false;
+      hideBulkProgress();
+      setBulkControlsDisabled(false);
+      renderAll();
     }
   }
 
@@ -1665,12 +1846,23 @@ export const ITEMS_JS = `(function () {
       colBtns[i].disabled = locked;
     }
     importCloseBtn.disabled = importReauthBusy;
+    if (importRunning) {
+      importStartBtn.textContent = "Importing " + Math.min(importIndex + 1, importQueue.length) + "/" + importQueue.length + "…";
+    } else if (importPausedForAuth) {
+      importStartBtn.textContent = "Paused";
+    } else {
+      importStartBtn.textContent = "Import";
+    }
     renderImportQueueSummary();
   }
 
-  function updateImportProgress() {
+  function updateImportProgress(statusText, state) {
     var total = importQueue.length;
     var done = Math.min(importIndex, total);
+    var pct = total > 0 ? Math.round((done / total) * 100) : 0;
+    var mode = state || (importRunning ? "running" : importPausedForAuth ? "paused" : importCancelled ? "cancelled" : "done");
+    importCurrentFile.textContent = statusText || "";
+    importProgressPct.textContent = pct + "%";
     importProgressLabel.textContent =
       done +
       " / " +
@@ -1682,26 +1874,62 @@ export const ITEMS_JS = `(function () {
       " duplicate · " +
       importFailedCount +
       " failed";
-    importProgressFill.style.width = total > 0 ? Math.round((done / total) * 100) + "%" : "0%";
+    if (mode === "running" || mode === "refreshing") {
+      importSpinner.classList.remove("hidden");
+    } else {
+      importSpinner.classList.add("hidden");
+    }
+    if (mode === "running" && done === 0) {
+      importProgressFill.className = "rc-progress-fill indeterminate";
+      importProgressFill.style.width = "";
+    } else if (mode === "running") {
+      importProgressFill.className = "rc-progress-fill active";
+      importProgressFill.style.width = pct + "%";
+    } else if (mode === "refreshing") {
+      importProgressFill.className = "rc-progress-fill active";
+      importProgressFill.style.width = "100%";
+    } else if (mode === "done") {
+      importProgressFill.className = "rc-progress-fill " + (importFailedCount > 0 ? "warn" : "ok");
+      importProgressFill.style.width = "100%";
+    } else {
+      importProgressFill.className = "rc-progress-fill warn";
+      importProgressFill.style.width = pct + "%";
+    }
   }
 
   function appendImportStatusRow(filename, badgeText, detail, kind) {
     importFailuresEl.classList.remove("hidden");
     var row = document.createElement("div");
-    row.className = "rc-import-status-row rc-mono " + (kind === "ok" ? "rc-import-ok" : kind === "warn" ? "rc-import-warn" : "rc-import-failure-row");
+    var rowCls = "rc-import-status-row rc-mono ";
+    var badgeCls = "badge";
+    if (kind === "ok") {
+      rowCls += "rc-import-ok";
+      badgeCls = "badge badge-ok";
+    } else if (kind === "dup") {
+      rowCls += "rc-import-dup";
+      badgeCls = "badge";
+    } else if (kind === "warn") {
+      rowCls += "rc-import-warn";
+      badgeCls = "badge badge-warn";
+    } else {
+      rowCls += "rc-import-failure-row";
+      badgeCls = "badge badge-err";
+    }
+    row.className = rowCls;
     if (badgeText) {
       var badge = document.createElement("span");
-      badge.className = "badge";
+      badge.className = badgeCls;
       badge.textContent = badgeText;
       row.appendChild(badge);
       row.appendChild(document.createTextNode(" "));
     }
     row.appendChild(document.createTextNode(detail ? filename + " — " + detail : filename));
     importFailuresEl.appendChild(row);
+    importFailuresEl.scrollTop = importFailuresEl.scrollHeight;
   }
 
   function appendImportFailure(filename, reason) {
-    appendImportStatusRow(filename, "", reason, "err");
+    appendImportStatusRow(filename, "failed", reason, "err");
   }
 
   function isEmlFile(file) {
@@ -1719,6 +1947,11 @@ export const ITEMS_JS = `(function () {
     importImportedCount = 0;
     importDuplicateCount = 0;
     importFailedCount = 0;
+    importCurrentFile.textContent = "";
+    importProgressPct.textContent = "0%";
+    importSpinner.classList.add("hidden");
+    importProgressFill.className = "rc-progress-fill";
+    importProgressFill.style.width = "0%";
     clearChildren(importFailuresEl);
     importFailuresEl.classList.add("hidden");
     importProgressWrap.classList.add("hidden");
@@ -1842,6 +2075,11 @@ export const ITEMS_JS = `(function () {
     importDateInput.value = "";
     importFilesInput.value = "";
     importFolderInput.value = "";
+    importCurrentFile.textContent = "";
+    importProgressPct.textContent = "0%";
+    importSpinner.classList.add("hidden");
+    importProgressFill.className = "rc-progress-fill";
+    importProgressFill.style.width = "0%";
     clearChildren(importFailuresEl);
     importFailuresEl.classList.add("hidden");
     importProgressWrap.classList.add("hidden");
@@ -1895,7 +2133,7 @@ export const ITEMS_JS = `(function () {
     importPausedForAuth = false;
     importReauthPanel.classList.add("hidden");
     importProgressWrap.classList.remove("hidden");
-    updateImportProgress();
+    updateImportProgress("Preparing " + importQueue.length + (importQueue.length === 1 ? " file…" : " files…"), "running");
     syncImportControls();
 
     var qs = "collection=" + encodeURIComponent(importCollection);
@@ -1913,18 +2151,23 @@ export const ITEMS_JS = `(function () {
         var isEml = isEmlFile(file);
         var fname = file.name || (isEml ? "email.eml" : "document");
         var sizeLimit = isEml ? maxImportRawBytes : maxDocumentUploadBytes;
+        updateImportProgress(
+          "Importing " + (importIndex + 1) + " of " + importQueue.length + ": " + fname + " (" + formatBytes(file.size) + ")…",
+          "running"
+        );
+        importStartBtn.textContent = "Importing " + (importIndex + 1) + "/" + importQueue.length + "…";
         if (file.size === 0) {
           importFailedCount++;
           appendImportFailure(fname, "Empty file");
           importIndex++;
-          updateImportProgress();
+          updateImportProgress("", "running");
           continue;
         }
         if (file.size > sizeLimit) {
           importFailedCount++;
           appendImportFailure(fname, "Exceeds " + formatBytes(sizeLimit) + " limit");
           importIndex++;
-          updateImportProgress();
+          updateImportProgress("", "running");
           continue;
         }
 
@@ -1970,7 +2213,7 @@ export const ITEMS_JS = `(function () {
           importFailedCount++;
           appendImportFailure(fname, (err && err.message) || "Network error");
           importIndex++;
-          updateImportProgress();
+          updateImportProgress("", "running");
           continue;
         } finally {
           if (importAbort === controller) importAbort = null;
@@ -1983,6 +2226,10 @@ export const ITEMS_JS = `(function () {
           importReauthPass.value = "";
           importReauthPanel.classList.remove("hidden");
           importReauthPass.focus();
+          updateImportProgress(
+            "Paused — session expired (" + (importQueue.length - importIndex) + " remaining)",
+            "paused"
+          );
           break;
         }
 
@@ -1990,7 +2237,15 @@ export const ITEMS_JS = `(function () {
         if (res.status === 201 && data.status === "imported") {
           importImportedCount++;
           importRefreshNeeded = true;
-          if (!isEml && data.markdown_status) {
+          if (isEml) {
+            var attCnt = Number(data.attachmentCount) || 0;
+            appendImportStatusRow(
+              fname,
+              "imported",
+              attCnt > 0 ? attCnt + (attCnt === 1 ? " attachment" : " attachments") : "",
+              "ok"
+            );
+          } else if (data.markdown_status) {
             if (data.markdown_status === "ok" || data.markdown_status === "inline_text") {
               appendImportStatusRow(fname, data.markdown_status, "", "ok");
             } else if (data.markdown_status === "truncated") {
@@ -2008,15 +2263,18 @@ export const ITEMS_JS = `(function () {
                 "warn"
               );
             }
+          } else {
+            appendImportStatusRow(fname, "imported", "", "ok");
           }
         } else if (res.status === 200 && data.status === "duplicate") {
           importDuplicateCount++;
+          appendImportStatusRow(fname, "duplicate", "Already in " + importCollection, "dup");
         } else {
           importFailedCount++;
           appendImportFailure(fname, data.error || "HTTP " + res.status);
         }
         importIndex++;
-        updateImportProgress();
+        updateImportProgress("", "running");
       }
     } finally {
       importRunning = false;
@@ -2026,19 +2284,25 @@ export const ITEMS_JS = `(function () {
 
     if (importPausedForAuth) return;
     if (importCancelled) {
+      updateImportProgress("Cancelled after " + importIndex + " of " + importQueue.length, "cancelled");
       setBanner(importStatus, "Import cancelled.", "banner-warn");
       if (importRefreshNeeded) await refreshItems();
       return;
     }
 
+    if (importRefreshNeeded) {
+      updateImportProgress("Refreshing item list…", "refreshing");
+      await refreshItems();
+    }
+    updateImportProgress(
+      "Completed " + importQueue.length + (importQueue.length === 1 ? " file" : " files"),
+      "done"
+    );
     setBanner(
       importStatus,
       "Done: " + importImportedCount + " imported, " + importDuplicateCount + " duplicate, " + importFailedCount + " failed.",
       importFailedCount > 0 ? "banner-warn" : "banner-ok"
     );
-    if (importRefreshNeeded) {
-      await refreshItems();
-    }
   }
 
   editDateInput.addEventListener("input", function () {
@@ -2304,6 +2568,11 @@ export const ITEMS_JS = `(function () {
   });
   importBtn.addEventListener("click", openImportModal);
   loadCancelBtn.addEventListener("click", function () { cancelLoadAll = true; });
+  bulkCancelBtn.addEventListener("click", function () {
+    bulkCancelRequested = true;
+    bulkCancelBtn.disabled = true;
+    bulkCancelBtn.textContent = "Cancelling…";
+  });
   importColSeg.addEventListener("click", function (ev) {
     if (importRunning || importPausedForAuth) return;
     var btn = ev.target && ev.target.closest("button");

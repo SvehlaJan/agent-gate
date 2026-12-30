@@ -47,6 +47,7 @@ import type {
   Env,
   InboxRawRequestParams,
   ItemContent,
+  ItemDeleteInfo,
   ItemKind,
   ItemMetadata,
   ReleaseMode,
@@ -251,6 +252,14 @@ const ITEMS_PAGE_BODY = `
       <button id="load-cancel-btn" type="button" class="rc-btn-xs">Cancel</button>
     </div>
 
+    <div id="bulk-progress" class="rc-progress-wrap hidden" role="status" aria-live="polite">
+      <span id="bulk-progress-spinner" class="rc-spinner" aria-hidden="true"></span>
+      <span id="bulk-progress-label" class="rc-mono">Deleting…</span>
+      <div class="rc-progress-track"><div id="bulk-progress-fill" class="rc-progress-fill"></div></div>
+      <span id="bulk-progress-pct" class="rc-mono muted"></span>
+      <button id="bulk-cancel-btn" type="button" class="rc-btn-xs">Cancel</button>
+    </div>
+
     <div id="ops-status" class="banner rc-inline-status hidden" role="status"></div>
 
     <div class="rc-split">
@@ -370,9 +379,14 @@ const ITEMS_PAGE_BODY = `
           <input id="import-folder-input" type="file" webkitdirectory multiple class="hidden">
         </div>
         <div id="import-queue-summary" class="rc-mono muted">No files selected.</div>
-        <div id="import-progress-wrap" class="rc-import-progress hidden" role="status">
-          <div id="import-progress-label" class="rc-mono">0 / 0</div>
+        <div id="import-progress-wrap" class="rc-import-progress hidden" role="status" aria-live="polite">
+          <div class="rc-import-progress-head">
+            <span id="import-spinner" class="rc-spinner hidden" aria-hidden="true"></span>
+            <span id="import-current-file" class="rc-import-current rc-mono"></span>
+            <span id="import-progress-pct" class="rc-mono muted">0%</span>
+          </div>
           <div class="rc-progress-track"><div id="import-progress-fill" class="rc-progress-fill"></div></div>
+          <div id="import-progress-label" class="rc-mono muted">0 / 0</div>
         </div>
         <div id="import-reauth-panel" class="rc-import-reauth hidden">
           <div class="banner banner-warn">Session expired — unlock to resume remaining files.</div>
@@ -2036,47 +2050,73 @@ export async function handleWebRequest(
     }
 
     const lookup = await doStub.getItemsDeleteInfo(idsRes.ids);
-    const deletedIds: string[] = [];
     const failedIds: string[] = [];
     const deferredIds: string[] = [];
+    const readyToDeleteIds: string[] = [];
     const blobStore = deps?.blobStore ?? new R2BlobStore(env.BLOBS);
     const blobStart = Date.now();
+    const R2_DELETE_CONCURRENCY = 6;
     let blobsDeleted = 0;
+    let cursor = 0;
 
-    for (let idx = 0; idx < lookup.found.length; idx++) {
-      const info = lookup.found[idx];
-      if (
-        blobsDeleted > 0 &&
-        blobsDeleted + info.attachmentCount > LIMITS.BULK_DELETE_MAX_BLOBS
-      ) {
-        for (let j = idx; j < lookup.found.length; j++) {
+    while (cursor < lookup.found.length) {
+      const wave: ItemDeleteInfo[] = [];
+      let plannedBlobs = blobsDeleted;
+      while (cursor < lookup.found.length) {
+        const info = lookup.found[cursor];
+        if (
+          plannedBlobs > 0 &&
+          plannedBlobs + info.attachmentCount > LIMITS.BULK_DELETE_MAX_BLOBS
+        ) {
+          break;
+        }
+        wave.push(info);
+        plannedBlobs += info.attachmentCount;
+        cursor++;
+      }
+      if (wave.length === 0) {
+        for (let j = cursor; j < lookup.found.length; j++) {
           deferredIds.push(lookup.found[j].id);
         }
         break;
       }
 
-      if (info.attachmentCount > 0) {
-        const keys: string[] = [];
-        for (let i = 0; i < info.attachmentCount; i++) {
-          keys.push(`${info.collection}/${info.id}/${i}`);
+      for (let i = 0; i < wave.length; i += R2_DELETE_CONCURRENCY) {
+        const slice = wave.slice(i, i + R2_DELETE_CONCURRENCY);
+        const results = await Promise.all(
+          slice.map(async (info) => {
+            if (info.attachmentCount === 0) {
+              return { info, ok: true };
+            }
+            const keys: string[] = [];
+            for (let k = 0; k < info.attachmentCount; k++) {
+              keys.push(`${info.collection}/${info.id}/${k}`);
+            }
+            try {
+              await blobStore.deleteMany(keys);
+              return { info, ok: true };
+            } catch {
+              return { info, ok: false };
+            }
+          }),
+        );
+        for (const r of results) {
+          if (r.ok) {
+            readyToDeleteIds.push(r.info.id);
+            blobsDeleted += r.info.attachmentCount;
+          } else {
+            failedIds.push(r.info.id);
+          }
         }
-        try {
-          await blobStore.deleteMany(keys);
-        } catch {
-          failedIds.push(info.id);
-          continue;
-        }
-      }
-
-      const deleted = await doStub.deleteItem(info.id);
-      if (deleted) {
-        deletedIds.push(info.id);
-        blobsDeleted += info.attachmentCount;
-      } else {
-        lookup.missingIds.push(info.id);
       }
     }
     const blobMs = Date.now() - blobStart;
+
+    const delRes = await doStub.deleteItems(readyToDeleteIds);
+    const deletedIds = delRes.deletedIds;
+    if (delRes.missingIds.length > 0) {
+      lookup.missingIds.push(...delRes.missingIds);
+    }
 
     if (failedIds.length > 0) {
       await sendThrottledErrorAlert(
@@ -2087,7 +2127,7 @@ export async function handleWebRequest(
       );
     }
 
-    const tagsSummary = await doStub.tagsList();
+    const tagsSummary = delRes.tagsSummary;
     logEvent(config, {
       traceId,
       event: "items.bulk_delete",

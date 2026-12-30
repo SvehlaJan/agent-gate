@@ -951,6 +951,10 @@ describe("POST /api/import/eml happy path, dedup, dates, logging & UI", () => {
     expect(js).toContain("/api/import/eml");
     expect(js).toContain("maxRawEmailBytes");
     expect(js).toContain("unlockWithPassphrase");
+    expect(js).toContain("importCurrentFile");
+    expect(js).toContain("importProgressPct");
+    expect(js).toContain('"imported"');
+    expect(js).toContain('"duplicate"');
     expect(js).not.toContain("Exceeds 15 MB limit");
     expect(js).not.toContain("innerHTML");
     expect(js).not.toContain("DOMParser");

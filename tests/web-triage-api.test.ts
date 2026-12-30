@@ -827,4 +827,93 @@ describe("Phase 4A: triage, forwarded_date overlay, bulk tags, bulk delete & inb
     expect(capJson.deletedIds).toHaveLength(4);
     expect(capJson.deferredIds).toEqual([capIds[4]]);
   });
+
+  it("bulk-deletes mixed 0-attachment and attachment items in one DO batch and purges live RAM tokens/releases", async () => {
+    const testEnv = makeEnv();
+    const { publicKeyJwk } = await setupVault();
+    const session = await signSessionToken(testEnv.SESSION_SECRET, Date.now() + 60_000);
+    const blobs = new TrackingBlobStore();
+    const stub = getGateStub();
+
+    const noAtt1 = await seedInboxItem({ blobs, tags: ["mixed"], subject: "No Att 1", attachmentCount: 0 });
+    const withAtt = await seedInboxItem({ blobs, tags: ["mixed"], subject: "With Att", attachmentCount: 2 });
+    const vaultItem = await seedVaultItem(publicKeyJwk, ["mixed"], "Vault Mixed");
+
+    const req = await stub.createAccessRequest({
+      kind: "vault",
+      agentId: "agent-alpha",
+      reason: "batch purge check",
+      tags: ["mixed"],
+      includeRaw: true,
+    });
+    if (!req.ok) throw new Error("expected ok");
+    await stub.commitRelease({
+      requestId: req.requestId,
+      kind: "vault",
+      releaseMode: "raw",
+      items: [
+        {
+          id: vaultItem.id,
+          kind: "email",
+          date: new Date().toISOString(),
+          ingested_at: new Date().toISOString(),
+          tags: ["mixed"],
+          sender: "owner@example.com",
+          subject: "Vault Mixed",
+          markdown: "Body",
+          has_html: false,
+          attachments: [],
+          downloadable_specs: [],
+          itemKeyB64Url: vaultItem.itemKeyB64Url,
+        },
+      ],
+    });
+    const liveToken = await stub.mintDownloadToken({
+      agentId: "agent-alpha",
+      collection: "inbox",
+      blobKey: `inbox/${withAtt}/0`,
+      itemKey: null,
+      iv: "AAAAAAAAAAAAAAAA",
+      itemId: withAtt,
+      attIndex: 0,
+      filename: "file-0.bin",
+      contentType: "application/octet-stream",
+      size: 5,
+    });
+
+    const res = await handleWebRequest(
+      new Request(`${PUBLIC_ORIGIN}/api/items/bulk-delete`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${session}`,
+          Origin: PUBLIC_ORIGIN,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ ids: [noAtt1, withAtt, vaultItem.id, "missing-mixed"] }),
+      }),
+      new URL(`${PUBLIC_ORIGIN}/api/items/bulk-delete`),
+      testEnv,
+      "bd-mixed",
+      { blobStore: blobs },
+    );
+    expect(res?.status).toBe(200);
+    const json = (await res!.json()) as {
+      deletedIds: string[];
+      failedIds: string[];
+      missingIds: string[];
+      deferredIds: string[];
+      tagsSummary: TagsListResult;
+    };
+    expect(json.deletedIds.sort()).toEqual([noAtt1, withAtt, vaultItem.id].sort());
+    expect(json.failedIds).toEqual([]);
+    expect(json.missingIds).toEqual(["missing-mixed"]);
+    expect(json.deferredIds).toEqual([]);
+    expect(json.tagsSummary.inbox.total).toBe(0);
+    expect(json.tagsSummary.vault.total).toBe(0);
+    expect(blobs.deleteManyCalls).toEqual([[`inbox/${withAtt}/0`, `inbox/${withAtt}/1`]]);
+    expect(await stub.claimDownloadToken(liveToken.token)).toEqual({ status: "not_found" });
+    expect(
+      await stub.claimAccessResult({ requestId: req.requestId, agentId: "agent-alpha" }),
+    ).toEqual({ status: "not_found" });
+  });
 });

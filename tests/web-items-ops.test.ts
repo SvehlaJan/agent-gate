@@ -269,6 +269,12 @@ describe("Phase 3: /items page, delete-blobs-first, Kill Switch, and throttled 5
     expect(html).toContain('id="inspector-pane"');
     expect(html).toContain('id="mobile-back-btn"');
     expect(html).toContain('id="bulk-bar"');
+    expect(html).toContain('id="bulk-progress"');
+    expect(html).toContain('id="bulk-progress-fill"');
+    expect(html).toContain('id="bulk-cancel-btn"');
+    expect(html).toContain('id="import-current-file"');
+    expect(html).toContain('id="import-progress-pct"');
+    expect(html).toContain('id="import-spinner"');
     expect(html).toContain('id="list-toolbar"');
     expect(html).toContain('id="select-all-cb"');
     expect(html).toContain('id="list-toolbar-count"');
@@ -287,12 +293,19 @@ describe("Phase 3: /items page, delete-blobs-first, Kill Switch, and throttled 5
     expect(itemsJs).toContain("syncSelectionUi");
     expect(itemsJs).toContain("selectionAnchorId");
     expect(itemsJs).toContain("queue.splice(0, 100)");
+    expect(itemsJs).toContain("bulkProgress");
+    expect(itemsJs).toContain("bulkCancelRequested");
+    expect(itemsJs).toContain("renderBulkProgress");
+    expect(itemsJs).not.toContain("innerHTML");
 
     const cssRes = await worker.fetch(new Request(`${PUBLIC_ORIGIN}/assets/app.css`), testEnv, makeCtx());
     expect(cssRes.status).toBe(200);
     const css = await cssRes.text();
     expect(css).toContain(".rc-list-toolbar");
     expect(css).toContain(".rc-row.selected");
+    expect(css).toContain(".rc-spinner");
+    expect(css).toContain(".indeterminate");
+    expect(css).toContain("prefers-reduced-motion");
 
     // Unauthenticated -> 401
     expect((await worker.fetch(new Request(`${PUBLIC_ORIGIN}/api/items`), testEnv, makeCtx())).status).toBe(401);
