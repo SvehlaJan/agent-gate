@@ -30,6 +30,8 @@ const ALLOWED_LOG_KEYS = new Set([
   "updatedCount",
   "skippedCount",
   "failureCount",
+  "scannedCount",
+  "redactionCount",
   // Byte sizes
   "rawSize",
   "headerBytes",
@@ -37,9 +39,11 @@ const ALLOWED_LOG_KEYS = new Set([
   "attachmentBytes",
   "textBytes",
   "inlineBytes",
+  "markdownBytes",
   // Timings
   "parseMs",
   "blobMs",
+  "aiMs",
   "durationMs",
   "waitMs",
   // HTTP & IP tag
@@ -54,16 +58,10 @@ const HEADER_POSITION_ERROR_CODES = new Set([
   "missing_arc",
 ]);
 
+import { bytesToHex } from "./crypto";
+
 const MAX_HEADER_NAMES = 20;
 const MAX_HEADER_NAME_LENGTH = 64;
-
-function bytesToHex(bytes: Uint8Array): string {
-  let hex = "";
-  for (let i = 0; i < bytes.length; i++) {
-    hex += bytes[i].toString(16).padStart(2, "0");
-  }
-  return hex;
-}
 
 export function generateTraceId(): string {
   const bytes = new Uint8Array(4);

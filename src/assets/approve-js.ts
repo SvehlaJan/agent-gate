@@ -2,6 +2,7 @@ export const APPROVE_JS = `(function () {
   "use strict";
 
   var cryptoApi = window.AgentGateCrypto;
+  var anonymizerApi = window.AgentGateAnonymizer;
   var pathParts = window.location.pathname.split("/").filter(Boolean);
   var requestId = pathParts.length >= 2 ? decodeURIComponent(pathParts[1]) : "";
 
@@ -12,9 +13,21 @@ export const APPROVE_JS = `(function () {
   var unlockStatus = document.getElementById("unlock-status");
 
   var reviewSection = document.getElementById("review-section");
+  var reqTitle = document.getElementById("req-title");
   var reqHeading = document.getElementById("req-heading");
   var reqTags = document.getElementById("req-tags");
   var reqReason = document.getElementById("req-reason");
+  var inboxRawWarn = document.getElementById("inbox-raw-warn");
+  var rawModePanel = document.getElementById("raw-mode-panel");
+  var modeMarkdownRadio = document.getElementById("mode-markdown-radio");
+  var modeRawRadio = document.getElementById("mode-raw-radio");
+  var dateRangeBar = document.getElementById("date-range-bar");
+  var dateRangePill = document.getElementById("date-range-pill");
+  var dateRangeNote = document.getElementById("date-range-note");
+  var clearDateFilterBtn = document.getElementById("clear-date-filter-btn");
+  var extraTermsBar = document.getElementById("extra-terms-bar");
+  var extraTermsInput = document.getElementById("extra-terms-input");
+  var vaultControls = document.getElementById("vault-controls");
   var reviewStatus = document.getElementById("review-status");
   var searchInput = document.getElementById("search-input");
   var showAllToggle = document.getElementById("show-all-toggle");
@@ -31,11 +44,23 @@ export const APPROVE_JS = `(function () {
 
   // Closure RAM only (no cookies, no Web Storage).
   var sessionToken = null;
+  var pendingWrapKey = null;
+  var pendingWrappedPriv = null;
   var privateKey = null;
+  var requestKind = null; // "vault" | "inbox_raw"
   var requestTagList = [];
+  var requestRaw = false;
+  var releaseMode = "markdown";
+  var requestSince = null;
+  var requestUntil = null;
+  var dateFilterActive = false;
+  var vaultStateInitialized = false;
+  var effectiveProfile = null;
   var loadedItems = [];
   var selectedIds = new Set();
+  var unanonymizedIds = new Set();
   var itemKeys = new Map();
+  var inboxRawSelections = new Map(); // id -> { includeBody, includeHtml, attIndices: Set }
   var nextBefore = null;
   var showingAll = false;
   var submitting = false;
@@ -57,14 +82,22 @@ export const APPROVE_JS = `(function () {
     reqHeading.textContent = "";
     reqTags.textContent = "";
     reqReason.textContent = "";
+    extraTermsInput.value = "";
     itemKeys.forEach(function (buf) {
       if (buf && typeof buf.fill === "function") buf.fill(0);
     });
     itemKeys.clear();
     selectedIds.clear();
+    unanonymizedIds.clear();
+    inboxRawSelections.clear();
     loadedItems = [];
     sessionToken = null;
+    pendingWrapKey = null;
+    pendingWrappedPriv = null;
     privateKey = null;
+    effectiveProfile = null;
+    requestKind = null;
+    vaultStateInitialized = false;
     nextBefore = null;
     passInput.value = "";
     reviewSection.classList.add("hidden");
@@ -76,6 +109,8 @@ export const APPROVE_JS = `(function () {
 
   function promptReunlock(message) {
     sessionToken = null;
+    pendingWrapKey = null;
+    pendingWrappedPriv = null;
     privateKey = null;
     passInput.value = "";
     unlockBtn.disabled = false;
@@ -89,6 +124,16 @@ export const APPROVE_JS = `(function () {
     return (n / 1048576).toFixed(2) + " MB";
   }
 
+  function parseExtraTerms() {
+    var raw = (extraTermsInput.value || "").trim();
+    if (!raw) return [];
+    return raw
+      .split(/[\\n,]+/)
+      .map(function (s) { return s.trim(); })
+      .filter(Boolean)
+      .slice(0, 20);
+  }
+
   function matchesRequestTags(tags) {
     if (requestTagList.length === 0) return true;
     for (var i = 0; i < tags.length; i++) {
@@ -97,10 +142,34 @@ export const APPROVE_JS = `(function () {
     return false;
   }
 
+  function getItemDateMs(item) {
+    var s = item.summary || {};
+    var raw = s.forwarded_date || s.date || "";
+    var ts = raw ? Date.parse(raw) : NaN;
+    return isFinite(ts) ? ts : item.created_at;
+  }
+
+  function parseBoundMs(iso, endOfDay) {
+    if (!iso) return null;
+    var ts = Date.parse(iso);
+    if (!isFinite(ts)) return null;
+    if (endOfDay && /^\\d{4}-\\d{2}-\\d{2}$/.test(iso)) {
+      return ts + 86400000 - 1;
+    }
+    return ts;
+  }
+
   function getFilteredItems() {
     var q = (searchInput.value || "").trim().toLowerCase();
-    if (!q) return loadedItems;
+    var sinceMs = dateFilterActive ? parseBoundMs(requestSince, false) : null;
+    var untilMs = dateFilterActive ? parseBoundMs(requestUntil, true) : null;
     return loadedItems.filter(function (item) {
+      if (sinceMs !== null || untilMs !== null) {
+        var ms = getItemDateMs(item);
+        if (sinceMs !== null && ms < sinceMs) return false;
+        if (untilMs !== null && ms > untilMs) return false;
+      }
+      if (!q) return true;
       var s = item.summary;
       if ((s.subject || "").toLowerCase().indexOf(q) !== -1) return true;
       if ((s.forwarded_from || "").toLowerCase().indexOf(q) !== -1) return true;
@@ -113,7 +182,34 @@ export const APPROVE_JS = `(function () {
     });
   }
 
+  function getInboxRawApprovedItemsPayload() {
+    var out = [];
+    inboxRawSelections.forEach(function (sel, id) {
+      var attIndices = [];
+      sel.attIndices.forEach(function (idx) { attIndices.push(idx); });
+      if (sel.includeBody || sel.includeHtml || attIndices.length > 0) {
+        out.push({
+          id: id,
+          includeBody: Boolean(sel.includeBody),
+          includeHtml: Boolean(sel.includeHtml),
+          attachmentIndices: attIndices
+        });
+      }
+    });
+    return out;
+  }
+
   function updateApproveButton() {
+    if (requestKind === "inbox_raw") {
+      var partsItems = getInboxRawApprovedItemsPayload();
+      hiddenSelectedBadge.textContent = "";
+      hiddenSelectedBadge.classList.add("hidden");
+      approveBtn.textContent = "Approve (" + partsItems.length + ")";
+      approveBtn.disabled = submitting || partsItems.length === 0;
+      denyBtn.disabled = submitting;
+      return;
+    }
+
     var count = selectedIds.size;
     var visibleIds = new Set(getFilteredItems().map(function (it) { return it.id; }));
     var hiddenCount = 0;
@@ -133,17 +229,71 @@ export const APPROVE_JS = `(function () {
     denyBtn.disabled = submitting;
   }
 
+  function appendHighlightedText(parent, rawText, profile, ctx, extraTerms) {
+    if (!rawText) return 0;
+    if (!anonymizerApi || !profile) {
+      parent.appendChild(document.createTextNode(rawText));
+      return 0;
+    }
+    var result = anonymizerApi.anonymizeText(rawText, profile, ctx, extraTerms);
+    var spans = result.spans || [];
+    if (spans.length === 0) {
+      parent.appendChild(document.createTextNode(rawText));
+      return 0;
+    }
+    var cursor = 0;
+    for (var i = 0; i < spans.length; i++) {
+      var sp = spans[i];
+      if (sp.start > cursor) {
+        parent.appendChild(document.createTextNode(rawText.slice(cursor, sp.start)));
+      }
+      var mark = document.createElement("mark");
+      mark.className = "rc-pii-mark";
+      mark.textContent = sp.placeholder;
+      mark.title = sp.category;
+      parent.appendChild(mark);
+      cursor = sp.end;
+    }
+    if (cursor < rawText.length) {
+      parent.appendChild(document.createTextNode(rawText.slice(cursor)));
+    }
+    return result.count || spans.length;
+  }
+
   function renderPreviewHost(item, previewHost) {
     clearChildren(previewHost);
     var data = item.previewData;
+    var shouldAnonymize =
+      releaseMode === "markdown" && !unanonymizedIds.has(item.id);
+    var ctx = anonymizerApi ? anonymizerApi.createAnonymizerContext() : null;
+    var extraTerms = shouldAnonymize ? parseExtraTerms() : [];
+
+    var headerRow = document.createElement("div");
+    headerRow.className = "muted";
+    headerRow.textContent = shouldAnonymize
+      ? "Preview (anonymized Markdown — highlighted tokens will be redacted)"
+      : "Preview (un-anonymized original content)";
+    previewHost.appendChild(headerRow);
+
     if (data.textSource === "html_stripped") {
       var note = document.createElement("div");
       note.className = "muted";
       note.textContent = "Preview extracted from HTML (plain text only)";
       previewHost.appendChild(note);
     }
+
     var textNode = document.createElement("div");
-    textNode.textContent = data.text || "(Empty message body)";
+    if (shouldAnonymize) {
+      appendHighlightedText(
+        textNode,
+        data.text || "(Empty message body)",
+        effectiveProfile,
+        ctx,
+        extraTerms
+      );
+    } else {
+      textNode.textContent = data.text || "(Empty message body)";
+    }
     previewHost.appendChild(textNode);
 
     if (Array.isArray(data.attachments) && data.attachments.length > 0) {
@@ -151,11 +301,27 @@ export const APPROVE_JS = `(function () {
       ul.className = "att-list";
       data.attachments.forEach(function (att) {
         var li = document.createElement("li");
-        li.textContent = att.filename + " (" + att.content_type + ", " + formatBytes(att.size) + ")";
+        var status = att.markdown_status ? " · " + att.markdown_status : "";
+        li.textContent =
+          att.filename + " (" + att.content_type + ", " + formatBytes(att.size) + status + ")";
         ul.appendChild(li);
       });
       previewHost.appendChild(ul);
     }
+  }
+
+  function refreshOpenPreviews() {
+    var hosts = itemsContainer.querySelectorAll(".preview-box");
+    hosts.forEach(function (host) {
+      var id = host.getAttribute("data-item-id");
+      if (!id || host.classList.contains("hidden")) return;
+      for (var i = 0; i < loadedItems.length; i++) {
+        if (loadedItems[i].id === id && loadedItems[i].previewData) {
+          renderPreviewHost(loadedItems[i], host);
+          break;
+        }
+      }
+    });
   }
 
   async function loadPreview(item, btn, previewHost) {
@@ -201,11 +367,15 @@ export const APPROVE_JS = `(function () {
         itemKeys.set(item.id, keyRaw);
       }
       var content = await cryptoApi.decryptVaultBody(keyRaw, item.id, data.body);
+      var rawMd = typeof content.markdown === "string" ? content.markdown : "";
       var rawText = content.text || "";
       var rawHtml = content.html || "";
-      var previewText = rawText;
-      var textSource = "plain";
-      if (rawText.trim().length < 200 && rawHtml.trim().length > 0) {
+      var previewText = rawMd || rawText;
+      var textSource = rawMd ? "markdown" : "plain";
+      if (!previewText.trim() && rawHtml.trim().length > 0) {
+        previewText = cryptoApi.stripHtmlToText(rawHtml, 65536);
+        textSource = "html_stripped";
+      } else if (!rawMd && rawText.trim().length < 200 && rawHtml.trim().length > 0) {
         previewText = cryptoApi.stripHtmlToText(rawHtml, 65536);
         textSource = "html_stripped";
       }
@@ -226,8 +396,136 @@ export const APPROVE_JS = `(function () {
     }
   }
 
-  function renderItems() {
+  function renderInboxRawItems() {
     clearChildren(itemsContainer);
+    if (loadedItems.length === 0) {
+      var empty = document.createElement("p");
+      empty.className = "muted";
+      empty.textContent = "No requested inbox items.";
+      itemsContainer.appendChild(empty);
+      updateApproveButton();
+      return;
+    }
+
+    loadedItems.forEach(function (item) {
+      var row = document.createElement("div");
+      row.className = item.deleted ? "item-row item-row-deleted" : "item-row";
+
+      var subj = document.createElement("div");
+      subj.className = "item-subject";
+      if (item.deleted) {
+        subj.textContent = "Item deleted since request was created (" + item.id + ")";
+        row.appendChild(subj);
+        itemsContainer.appendChild(row);
+        return;
+      }
+
+      subj.textContent = item.subject || "(no subject)";
+      var meta = document.createElement("div");
+      meta.className = "item-meta";
+      var dateLabel = item.date ? item.date.slice(0, 10) : "";
+      meta.textContent = [item.kind === "document" ? "DOC" : "EMAIL", item.sender || "", dateLabel]
+        .filter(Boolean)
+        .join(" · ");
+      row.appendChild(subj);
+      row.appendChild(meta);
+
+      if (Array.isArray(item.tags) && item.tags.length > 0) {
+        var badges = document.createElement("div");
+        badges.className = "badges";
+        item.tags.forEach(function (t) {
+          var b = document.createElement("span");
+          b.className = "badge";
+          b.textContent = t;
+          badges.appendChild(b);
+        });
+        row.appendChild(badges);
+      }
+
+      var sel = inboxRawSelections.get(item.id);
+      if (!sel) {
+        sel = { includeBody: false, includeHtml: false, attIndices: new Set() };
+        inboxRawSelections.set(item.id, sel);
+      }
+
+      var partsList = document.createElement("div");
+      partsList.className = "rc-raw-parts-list";
+
+      if (item.hasText) {
+        var bodyLabel = document.createElement("label");
+        bodyLabel.className = "toggle-label";
+        var bodyCb = document.createElement("input");
+        bodyCb.type = "checkbox";
+        bodyCb.checked = sel.includeBody;
+        bodyCb.addEventListener("change", function () {
+          sel.includeBody = bodyCb.checked;
+          updateApproveButton();
+        });
+        bodyLabel.appendChild(bodyCb);
+        bodyLabel.appendChild(document.createTextNode("Un-anonymized text / Markdown"));
+        partsList.appendChild(bodyLabel);
+      }
+
+      if (item.hasHtml) {
+        var htmlLabel = document.createElement("label");
+        htmlLabel.className = "toggle-label";
+        var htmlCb = document.createElement("input");
+        htmlCb.type = "checkbox";
+        htmlCb.checked = sel.includeHtml;
+        htmlCb.addEventListener("change", function () {
+          sel.includeHtml = htmlCb.checked;
+          updateApproveButton();
+        });
+        htmlLabel.appendChild(htmlCb);
+        htmlLabel.appendChild(document.createTextNode("Raw HTML"));
+        partsList.appendChild(htmlLabel);
+      }
+
+      (item.attachments || []).forEach(function (att) {
+        var attLabel = document.createElement("label");
+        attLabel.className = "toggle-label";
+        var attCb = document.createElement("input");
+        attCb.type = "checkbox";
+        attCb.checked = sel.attIndices.has(att.index);
+        attCb.addEventListener("change", function () {
+          if (attCb.checked) sel.attIndices.add(att.index);
+          else sel.attIndices.delete(att.index);
+          updateApproveButton();
+        });
+        var st = att.markdown_status ? " · " + att.markdown_status : "";
+        attLabel.appendChild(attCb);
+        attLabel.appendChild(
+          document.createTextNode(
+            "Attachment: " + att.filename + " (" + att.content_type + ", " + formatBytes(att.size) + st + ")"
+          )
+        );
+        partsList.appendChild(attLabel);
+      });
+
+      row.appendChild(partsList);
+      itemsContainer.appendChild(row);
+    });
+
+    loadOlderBtn.classList.add("hidden");
+    updateApproveButton();
+  }
+
+  function renderVaultItems() {
+    clearChildren(itemsContainer);
+    if (requestSince || requestUntil) {
+      dateRangeBar.classList.remove("hidden");
+      dateRangePill.textContent =
+        "Requested range: " + (requestSince || "…") + " → " + (requestUntil || "…");
+      dateRangeNote.textContent = dateFilterActive
+        ? "Filtered within the newest " + loadedItems.length + " loaded vault items — click Load older to check earlier imports."
+        : "Date filter cleared — showing all loaded vault items.";
+      clearDateFilterBtn.classList.toggle("hidden", !dateFilterActive);
+    } else {
+      dateRangeBar.classList.add("hidden");
+    }
+
+    extraTermsBar.classList.toggle("hidden", releaseMode !== "markdown");
+
     var visible = getFilteredItems();
 
     if (visible.length === 0) {
@@ -235,7 +533,7 @@ export const APPROVE_JS = `(function () {
       empty.className = "muted";
       empty.textContent = loadedItems.length === 0
         ? "No matching vault items."
-        : "No loaded items match your search filter.";
+        : "No loaded items match your filter.";
       itemsContainer.appendChild(empty);
     }
 
@@ -268,7 +566,9 @@ export const APPROVE_JS = `(function () {
       meta.className = "item-meta";
       var senderLabel = item.summary.forwarded_from || item.summary.from || "";
       var dateLabel = item.summary.date ? item.summary.date.slice(0, 10) : "";
-      meta.textContent = [senderLabel, dateLabel].filter(Boolean).join(" · ");
+      meta.textContent = [item.summary.kind === "document" ? "DOC" : "", senderLabel, dateLabel]
+        .filter(Boolean)
+        .join(" · ");
 
       var badges = document.createElement("div");
       badges.className = "badges";
@@ -285,6 +585,8 @@ export const APPROVE_JS = `(function () {
         badges.appendChild(off);
       }
 
+      main.appendChild(subj);
+      main.appendChild(meta);
       var atts = item.summary.attachments || [];
       if (atts.length > 0) {
         var attSummary = document.createElement("div");
@@ -292,14 +594,25 @@ export const APPROVE_JS = `(function () {
         attSummary.textContent = atts
           .map(function (a) { return a.filename + " (" + formatBytes(a.size) + ")"; })
           .join(", ");
-        main.appendChild(subj);
-        main.appendChild(meta);
         main.appendChild(attSummary);
-      } else {
-        main.appendChild(subj);
-        main.appendChild(meta);
       }
       main.appendChild(badges);
+
+      if (!item.decryptError && releaseMode === "markdown") {
+        var optOutWrap = document.createElement("label");
+        optOutWrap.className = "toggle-label rc-optout-label";
+        var optOutCb = document.createElement("input");
+        optOutCb.type = "checkbox";
+        optOutCb.checked = unanonymizedIds.has(item.id);
+        optOutCb.addEventListener("change", function () {
+          if (optOutCb.checked) unanonymizedIds.add(item.id);
+          else unanonymizedIds.delete(item.id);
+          refreshOpenPreviews();
+        });
+        optOutWrap.appendChild(optOutCb);
+        optOutWrap.appendChild(document.createTextNode("Do not anonymize this item"));
+        main.appendChild(optOutWrap);
+      }
 
       head.appendChild(cb);
       head.appendChild(main);
@@ -312,6 +625,7 @@ export const APPROVE_JS = `(function () {
         previewBtn.textContent = item.previewOpen && item.previewData ? "Hide preview" : "Preview";
 
         var previewHost = document.createElement("div");
+        previewHost.setAttribute("data-item-id", item.id);
         if (item.previewOpen && item.previewData) {
           previewHost.className = "preview-box";
           renderPreviewHost(item, previewHost);
@@ -337,8 +651,16 @@ export const APPROVE_JS = `(function () {
     updateApproveButton();
   }
 
+  function renderItems() {
+    if (requestKind === "inbox_raw") {
+      renderInboxRawItems();
+    } else {
+      renderVaultItems();
+    }
+  }
+
   async function fetchApprovePage(append) {
-    if (!sessionToken || !privateKey) return;
+    if (!sessionToken) return;
     var qs = [];
     if (showingAll) qs.push("all=1");
     if (append && nextBefore) qs.push("before=" + encodeURIComponent(nextBefore));
@@ -370,16 +692,69 @@ export const APPROVE_JS = `(function () {
     }
 
     var data = await res.json();
-    requestTagList = Array.isArray(data.tags) ? data.tags : [];
+    requestKind = data.kind === "inbox_raw" ? "inbox_raw" : "vault";
     reqHeading.textContent = "Agent: " + data.agentId;
-    reqTags.textContent = requestTagList.length > 0
-      ? "Requested tags: " + requestTagList.join(", ")
-      : "Requested tags: entire vault";
     reqReason.textContent = data.reason;
 
+    if (requestKind === "inbox_raw") {
+      // Skip RSA private-key unwrapping completely for inbox_raw requests.
+      pendingWrapKey = null;
+      pendingWrappedPriv = null;
+      reqTitle.textContent = "Raw Inbox Access Request";
+      reqTags.textContent = (data.items || []).length + " requested inbox item(s)";
+      inboxRawWarn.classList.remove("hidden");
+      rawModePanel.classList.add("hidden");
+      dateRangeBar.classList.add("hidden");
+      extraTermsBar.classList.add("hidden");
+      vaultControls.classList.add("hidden");
+      loadedItems = Array.isArray(data.items) ? data.items : [];
+      nextBefore = null;
+      unlockSection.classList.add("hidden");
+      reviewSection.classList.remove("hidden");
+      stickyBar.classList.remove("hidden");
+      reviewStatus.classList.add("hidden");
+      renderInboxRawItems();
+      return;
+    }
+
+    // kind === "vault"
+    if (!privateKey && pendingWrapKey && pendingWrappedPriv) {
+      privateKey = await cryptoApi.unwrapVaultPrivateKey(
+        pendingWrapKey,
+        pendingWrappedPriv
+      );
+      pendingWrapKey = null;
+      pendingWrappedPriv = null;
+    }
+    reqTitle.textContent = "Vault Access Request";
+    inboxRawWarn.classList.add("hidden");
+    vaultControls.classList.remove("hidden");
+
+    requestTagList = Array.isArray(data.tags) ? data.tags : [];
+    requestRaw = Boolean(data.raw);
+    if (!vaultStateInitialized) {
+      releaseMode = "markdown";
+      modeMarkdownRadio.checked = true;
+      modeRawRadio.checked = false;
+      requestSince = data.since || null;
+      requestUntil = data.until || null;
+      dateFilterActive = Boolean(requestSince || requestUntil);
+      if (anonymizerApi && data.anonymizerProfile) {
+        effectiveProfile = anonymizerApi.buildEffectiveProfile(
+          data.anonymizerProfile,
+          data.autoSeededEmails || []
+        );
+      }
+      vaultStateInitialized = true;
+    }
     if (!append) {
       loadedItems = [];
     }
+    rawModePanel.classList.toggle("hidden", !requestRaw);
+
+    reqTags.textContent = requestTagList.length > 0
+      ? "Requested tags: " + requestTagList.join(", ")
+      : "Requested tags: entire vault";
 
     var existingIds = new Set(loadedItems.map(function (it) { return it.id; }));
     for (var i = 0; i < data.items.length; i++) {
@@ -424,36 +799,53 @@ export const APPROVE_JS = `(function () {
     reviewSection.classList.remove("hidden");
     stickyBar.classList.remove("hidden");
     reviewStatus.classList.add("hidden");
-    renderItems();
+    renderVaultItems();
   }
 
   async function submitDecision(decision) {
     if (submitting) return;
-    if (!sessionToken || !privateKey) {
+    if (!sessionToken) {
       promptReunlock("Session expired — unlock again to submit. Your selections are preserved.");
       return;
     }
-    if (decision === "approve" && selectedIds.size === 0) {
-      return;
-    }
 
-    submitting = true;
-    updateApproveButton();
-    setBanner(reviewStatus, decision === "approve" ? "Submitting approval..." : "Submitting denial...", "banner-warn");
-
-    try {
-      var body = { decision: decision };
-      if (decision === "approve") {
+    var body = { decision: decision };
+    if (decision === "approve") {
+      if (requestKind === "inbox_raw") {
+        var partsPayload = getInboxRawApprovedItemsPayload();
+        if (partsPayload.length === 0) return;
+        body.items = partsPayload;
+      } else {
+        if (!privateKey || selectedIds.size === 0) return;
+        body.releaseMode = releaseMode;
+        if (releaseMode === "markdown") {
+          var terms = parseExtraTerms();
+          if (terms.length > 0) body.extraTerms = terms;
+        }
         var list = [];
         selectedIds.forEach(function (id) {
           var keyRaw = itemKeys.get(id);
           if (keyRaw) {
-            list.push({ id: id, itemKey: cryptoApi.toBase64Url(keyRaw) });
+            list.push({
+              id: id,
+              itemKey: cryptoApi.toBase64Url(keyRaw),
+              anonymize: !unanonymizedIds.has(id)
+            });
           }
         });
         body.items = list;
       }
+    }
 
+    submitting = true;
+    updateApproveButton();
+    setBanner(
+      reviewStatus,
+      decision === "approve" ? "Submitting approval..." : "Submitting denial...",
+      "banner-warn"
+    );
+
+    try {
       var res = await fetch("/api/approve/" + encodeURIComponent(requestId), {
         method: "POST",
         headers: {
@@ -506,7 +898,7 @@ export const APPROVE_JS = `(function () {
     }
 
     unlockBtn.disabled = true;
-    setBanner(unlockStatus, "Unlocking vault (600,000 PBKDF2 iterations)...", "banner-warn");
+    setBanner(unlockStatus, "Unlocking (600,000 PBKDF2 iterations)...", "banner-warn");
 
     var authKeyBytes = null;
     try {
@@ -534,14 +926,20 @@ export const APPROVE_JS = `(function () {
       }
 
       sessionToken = verifyData.sessionToken;
-      privateKey = await cryptoApi.unwrapVaultPrivateKey(
-        derived.wrapKey,
-        verifyData.wrapped_private_key_json
-      );
+      pendingWrapKey = derived.wrapKey;
+      pendingWrappedPriv = verifyData.wrapped_private_key_json;
       passInput.value = "";
       unlockStatus.classList.add("hidden");
 
       if (loadedItems.length > 0) {
+        if (requestKind === "vault" && !privateKey && pendingWrapKey && pendingWrappedPriv) {
+          privateKey = await cryptoApi.unwrapVaultPrivateKey(
+            pendingWrapKey,
+            pendingWrappedPriv
+          );
+        }
+        pendingWrapKey = null;
+        pendingWrappedPriv = null;
         unlockSection.classList.add("hidden");
         reviewSection.classList.remove("hidden");
         stickyBar.classList.remove("hidden");
@@ -557,6 +955,19 @@ export const APPROVE_JS = `(function () {
     }
   });
 
+  function onReleaseModeChange() {
+    releaseMode = modeRawRadio.checked ? "raw" : "markdown";
+    extraTermsBar.classList.toggle("hidden", releaseMode !== "markdown");
+    renderVaultItems();
+  }
+
+  modeMarkdownRadio.addEventListener("change", onReleaseModeChange);
+  modeRawRadio.addEventListener("change", onReleaseModeChange);
+  clearDateFilterBtn.addEventListener("click", function () {
+    dateFilterActive = false;
+    renderVaultItems();
+  });
+  extraTermsInput.addEventListener("input", refreshOpenPreviews);
   searchInput.addEventListener("input", renderItems);
   showAllToggle.addEventListener("change", function () {
     showingAll = showAllToggle.checked;
@@ -566,11 +977,11 @@ export const APPROVE_JS = `(function () {
     getFilteredItems().forEach(function (it) {
       if (!it.decryptError) selectedIds.add(it.id);
     });
-    renderItems();
+    renderVaultItems();
   });
   clearBtn.addEventListener("click", function () {
     getFilteredItems().forEach(function (it) { selectedIds.delete(it.id); });
-    renderItems();
+    renderVaultItems();
   });
   loadOlderBtn.addEventListener("click", function () {
     fetchApprovePage(true);

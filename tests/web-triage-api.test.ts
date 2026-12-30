@@ -57,13 +57,13 @@ async function resetGateDo(): Promise<void> {
     state.storage.sql.exec("DELETE FROM access_requests");
     state.storage.sql.exec("DELETE FROM config");
     const priv = instance as unknown as {
-      releases: Map<string, { cancelKeepalive: () => void; items: Array<{ itemKeyRaw: Uint8Array }> }>;
+      releases: Map<string, { cancelKeepalive: () => void; items: Array<{ itemKeyRaw: Uint8Array | null }> }>;
       downloadTokens: Map<string, { cancelKeepalive: () => void; itemKey: Uint8Array | null }>;
       waiters: Map<string, Set<() => void>>;
       errorAlertLastSent: Map<string, number>;
     };
     for (const [, r] of priv.releases) {
-      for (const it of r.items) it.itemKeyRaw.fill(0);
+      for (const it of r.items) it.itemKeyRaw?.fill(0);
       r.cancelKeepalive();
     }
     priv.releases.clear();
@@ -446,7 +446,7 @@ describe("Phase 4A: triage, forwarded_date overlay, bulk tags, bulk delete & inb
     expect(json.forwarded_date).toBe("2024-03-10T09:00:00.000Z");
   });
 
-  it("PATCHes inbox & vault items, overlays edited forwarded_date everywhere, and filters inboxList since/until by effective original date", async () => {
+  it("PATCHes inbox & vault items, overlays edited forwarded_date everywhere, and filters queryInboxCandidates since/until by effective original date", async () => {
     const testEnv = makeEnv();
     const { publicKeyJwk } = await setupVault();
     const session = await signSessionToken(testEnv.SESSION_SECRET, Date.now() + 60_000);
@@ -469,7 +469,12 @@ describe("Phase 4A: triage, forwarded_date overlay, bulk tags, bulk delete & inb
       )
     ).json()) as { tagsSummary: TagsListResult };
     expect(listRes.tagsSummary).toEqual({
-      inbox: { total: 1, tags: { shopping: 1 } },
+      inbox: {
+        total: 1,
+        oldest_date: "2023-06-15T10:00:00.000Z",
+        newest_date: "2023-06-15T10:00:00.000Z",
+        tags: { shopping: 1 },
+      },
       vault: { total: 1, tags: { tax: 1 } },
     });
 
@@ -497,8 +502,30 @@ describe("Phase 4A: triage, forwarded_date overlay, bulk tags, bulk delete & inb
     expect(patchInboxJson.tagsSummary.inbox.tags).toEqual({ shopping: 1, warranty: 1 });
 
     // inbox_read and /inbox-body BOTH overlay the edited forwarded_date.
-    const readRes = await stub.inboxRead({ agentId: "agent-alpha", ids: [oldFwdId] });
-    expect(readRes.items[0].content.forwarded_date).toBe("2022-05-01T12:00:00.000Z");
+    const readRes = await worker.fetch(
+      new Request(`${PUBLIC_ORIGIN}/mcp`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: "Bearer test-token-alpha-0000000000000000",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name: "inbox_read", arguments: { ids: [oldFwdId] } },
+        }),
+      }),
+      testEnv,
+      makeCtx(),
+    );
+    const readRpc = (await readRes.json()) as {
+      result: { content: Array<{ text: string }> };
+    };
+    const readPayload = JSON.parse(readRpc.result.content[0].text) as {
+      items: Array<{ date: string }>;
+    };
+    expect(readPayload.items[0].date).toBe("2022-05-01T12:00:00.000Z");
     const previewJson = (await (
       await worker.fetch(
         new Request(`${PUBLIC_ORIGIN}/api/items/${oldFwdId}/inbox-body`, {
@@ -510,14 +537,18 @@ describe("Phase 4A: triage, forwarded_date overlay, bulk tags, bulk delete & inb
     ).json()) as { forwarded_date: string };
     expect(previewJson.forwarded_date).toBe("2022-05-01T12:00:00.000Z");
 
-    // inboxList since/until filters by effective original date (2022-05-01), NOT created_at (2026-12-25).
-    const hit2022 = await stub.inboxList({
+    // queryInboxCandidates since/until filters by effective original date (2022-05-01), NOT created_at (2026-12-25).
+    const hit2022 = await stub.queryInboxCandidates({
       since: Date.UTC(2022, 0, 1),
       until: Date.UTC(2022, 11, 31, 23, 59, 59),
+      limit: 10,
     });
-    expect(hit2022.items.map((i) => i.id)).toEqual([oldFwdId]);
-    const miss2026 = await stub.inboxList({ since: Date.UTC(2026, 0, 1) });
-    expect(miss2026.items).toHaveLength(0);
+    expect(hit2022.rows.map((i) => i.id)).toEqual([oldFwdId]);
+    const miss2026 = await stub.queryInboxCandidates({
+      since: Date.UTC(2026, 0, 1),
+      limit: 10,
+    });
+    expect(miss2026.rows).toHaveLength(0);
 
     // Vault PATCH rejects plaintext forwarded_date, reused IV, unknown summary field, and >32768 B ct.
     const rejectPlainDate = await worker.fetch(
@@ -626,24 +657,38 @@ describe("Phase 4A: triage, forwarded_date overlay, bulk tags, bulk delete & inb
     ).toBe("2023-02-14T00:00:00.000Z");
 
     const req = await stub.createAccessRequest({
+      kind: "vault",
       agentId: "agent-alpha",
       reason: "check overlay",
       tags: ["tax"],
-      includeHtml: false,
+      includeRaw: false,
     });
     if (!req.ok) throw new Error("expected ok");
-    await stub.submitDecision({
-      requestId: req.requestId,
-      decision: "approve",
-      items: [{ id: vaultItem.id, itemKey: vaultItem.itemKeyB64Url }],
-    });
-    const claimed = await stub.claimVaultResult({
+    const decideRes = await worker.fetch(
+      new Request(`${PUBLIC_ORIGIN}/api/approve/${req.requestId}`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${session}`,
+          Origin: PUBLIC_ORIGIN,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          decision: "approve",
+          releaseMode: "markdown",
+          items: [{ id: vaultItem.id, itemKey: vaultItem.itemKeyB64Url }],
+        }),
+      }),
+      testEnv,
+      makeCtx(),
+    );
+    expect(decideRes.status).toBe(200);
+    const claimed = await stub.claimAccessResult({
       requestId: req.requestId,
       agentId: "agent-alpha",
     });
     expect(claimed.status).toBe("approved");
     if (claimed.status === "approved") {
-      expect(claimed.items[0].content.forwarded_date).toBe("2023-02-14T00:00:00.000Z");
+      expect(claimed.items[0].date).toBe("2023-02-14T00:00:00.000Z");
     }
   });
 

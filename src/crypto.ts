@@ -3,6 +3,7 @@ import type {
   Collection,
   KdfParams,
   SealedBodyEnvelope,
+  SealedConfigEnvelope,
   SealedSummaryEnvelope,
   SetupValidationResult,
   WrappedPrivateKeyEnvelope,
@@ -20,7 +21,11 @@ export const VAULT_PRIVATE_KEY_AAD = encoder.encode(
   "v=1|alg=A256GCM|purpose=vault-private-key",
 );
 
-function bytesToHex(bytes: Uint8Array): string {
+export const ANONYMIZER_PROFILE_AAD = encoder.encode(
+  "v=1|alg=A256GCM|purpose=anonymizer-profile",
+);
+
+export function bytesToHex(bytes: Uint8Array): string {
   let hex = "";
   for (let i = 0; i < bytes.length; i++) {
     hex += bytes[i].toString(16).padStart(2, "0");
@@ -245,6 +250,51 @@ export async function openInboxBody(
     part: "body",
   });
   const pt = await openBytes(key, iv, ct, aad);
+  return decoder.decode(pt);
+}
+
+export async function sealAnonymizerProfile(
+  key: CryptoKey,
+  profileJson: string,
+): Promise<SealedConfigEnvelope> {
+  const { iv, ciphertext } = await sealBytes(
+    key,
+    encoder.encode(profileJson),
+    ANONYMIZER_PROFILE_AAD,
+  );
+  return {
+    v: 1,
+    alg: "A256GCM",
+    payload: {
+      iv: toBase64Url(iv),
+      ct: toBase64Url(ciphertext),
+    },
+  };
+}
+
+export async function openAnonymizerProfile(
+  key: CryptoKey,
+  envelope: SealedConfigEnvelope,
+): Promise<string> {
+  if (!envelope || envelope.v !== 1) {
+    throw new Error("Unsupported config envelope version");
+  }
+  if (envelope.alg !== "A256GCM") {
+    throw new Error("Unsupported envelope algorithm for anonymizer profile");
+  }
+  if (
+    !envelope.payload ||
+    typeof envelope.payload.iv !== "string" ||
+    typeof envelope.payload.ct !== "string"
+  ) {
+    throw new Error("Malformed sealed config envelope");
+  }
+  const iv = fromBase64Url(envelope.payload.iv);
+  if (iv.byteLength !== IV_BYTES) {
+    throw new Error(`AES-GCM IV must be exactly ${IV_BYTES} bytes`);
+  }
+  const ct = fromBase64Url(envelope.payload.ct);
+  const pt = await openBytes(key, iv, ct, ANONYMIZER_PROFILE_AAD);
   return decoder.decode(pt);
 }
 

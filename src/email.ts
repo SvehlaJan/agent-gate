@@ -3,6 +3,7 @@ import { type BlobStore, R2BlobStore } from "./blobs";
 import { LIMITS, parseConfig } from "./config";
 import {
   buildAad,
+  bytesToHex,
   generateUuidV7,
   hmacSha256Hex,
   importAesKey,
@@ -23,6 +24,13 @@ import {
   stripHtmlToText,
   stripLeakedHtmlHeaderPrefix,
 } from "./ingest/forward";
+import {
+  type ToMarkdownFn,
+  convertBinaryToMarkdown,
+  createWorkersAiToMarkdown,
+  selectEmailBodyMarkdown,
+  truncateMarkdownToJsonBudget,
+} from "./ingest/markdown";
 import { routeRecipient } from "./ingest/route";
 import { readHeaderBlock, verifyHeaders } from "./ingest/verify";
 import { generateTraceId, logEvent } from "./log";
@@ -45,6 +53,7 @@ export interface EmailDeps {
   blobStore?: BlobStore;
   fetchFn?: typeof fetch;
   doStub?: DurableObjectStub<GateDO>;
+  toMarkdownFn?: ToMarkdownFn;
 }
 
 interface KeptAttachment {
@@ -61,7 +70,9 @@ interface ErrorSizes {
   headerBytes?: number;
   contentBytes?: number;
   attachmentBytes?: number;
+  markdownBytes?: number;
   parseMs?: number;
+  aiMs?: number;
   blobMs?: number;
 }
 
@@ -73,6 +84,9 @@ export interface ImportEmlParams {
   doStub: DurableObjectStub<GateDO>;
   blobStore: BlobStore;
   vaultPublicKeyJwk?: JsonWebKey | null;
+  toMarkdownFn?: ToMarkdownFn;
+  deadlineMs?: number;
+  traceId?: string;
 }
 
 export type ImportEmlResult =
@@ -144,14 +158,6 @@ function clampEmailDate(
     return null;
   }
   return new Date(parsedMs).toISOString();
-}
-
-function bytesToHex(bytes: Uint8Array): string {
-  let hex = "";
-  for (let i = 0; i < bytes.length; i++) {
-    hex += bytes[i].toString(16).padStart(2, "0");
-  }
-  return hex;
 }
 
 function isEmptyOrPlaceholderText(raw: string): boolean {
@@ -243,6 +249,9 @@ async function sealAndStoreEmail(params: {
   doStub: DurableObjectStub<GateDO>;
   blobStore: BlobStore;
   baseSizes: ErrorSizes;
+  toMarkdownFn?: ToMarkdownFn;
+  deadlineMs?: number;
+  traceId?: string;
 }): Promise<SealAndStoreResult> {
   const {
     email,
@@ -259,7 +268,10 @@ async function sealAndStoreEmail(params: {
     doStub,
     blobStore,
     baseSizes,
+    toMarkdownFn,
   } = params;
+  const deadlineMs =
+    params.deadlineMs ?? Date.now() + LIMITS.TO_MARKDOWN_TOTAL_BUDGET_MS;
 
   let latestSizes: ErrorSizes = { ...baseSizes };
   const uploadedKeys: string[] = [];
@@ -341,6 +353,7 @@ async function sealAndStoreEmail(params: {
     }));
 
     const content: ItemContent = {
+      kind: "email",
       headers: {
         from,
         to,
@@ -352,16 +365,19 @@ async function sealAndStoreEmail(params: {
       forwarded_date: forwardedDate,
       text: email.text ?? null,
       html: email.html ?? null,
+      markdown: null,
+      markdown_truncated: false,
       attachments: descriptors,
     };
 
-    // Exact byte length before uploading blobs (real 12-byte base64url IVs are always 16 chars).
-    const contentBytes = encoder.encode(JSON.stringify(content)).byteLength;
-    latestSizes = { ...baseSizes, contentBytes, attachmentBytes };
-    if (contentBytes > LIMITS.MAX_CONTENT_BYTES) {
+    // Enforce raw 2 MB ceiling BEFORE computing Markdown or calling Workers AI.
+    const baseSerializedBytes = encoder.encode(JSON.stringify(content)).byteLength;
+    latestSizes = { ...baseSizes, contentBytes: baseSerializedBytes, attachmentBytes };
+    if (baseSerializedBytes > LIMITS.MAX_RAW_CONTENT_BYTES) {
       return { ok: false, errorCode: "oversize_content", sizes: latestSizes };
     }
 
+    // Deduplicate BEFORE running htmlToMarkdown, env.AI.toMarkdown(), or R2 puts.
     const messageIdHmac = await hmacSha256Hex(
       config.sessionSecret,
       `mid:${collection}:${messageId}`,
@@ -374,7 +390,29 @@ async function sealAndStoreEmail(params: {
       };
     }
 
+    // Fail-open Markdown conversion bounded by actual remaining JSON-serialized budget.
+    let remainingJsonBudget = Math.max(
+      0,
+      LIMITS.MAX_CONTENT_BYTES - baseSerializedBytes - 2048,
+    );
+    let markdownBytes = 0;
+    let totalAiMs = 0;
+
+    const rawBodyMd = selectEmailBodyMarkdown(email.text, email.html);
+    if (rawBodyMd !== null) {
+      const trunc = truncateMarkdownToJsonBudget(
+        rawBodyMd,
+        LIMITS.MAX_ITEM_MARKDOWN_BYTES,
+        remainingJsonBudget,
+      );
+      content.markdown = trunc.text;
+      content.markdown_truncated = trunc.truncated;
+      remainingJsonBudget = Math.max(0, remainingJsonBudget - trunc.jsonBytes - 64);
+      markdownBytes += encoder.encode(trunc.text).byteLength;
+    }
+
     const metadata: ItemMetadata = {
+      kind: "email",
       from,
       forwarded_from: forwardedFrom,
       forwarded_date: forwardedDate,
@@ -410,6 +448,60 @@ async function sealAndStoreEmail(params: {
       for (let i = 0; i < kept.length; i++) {
         const att = kept[i];
         try {
+          const conv = await convertBinaryToMarkdown({
+            filename: att.filename,
+            contentType: att.contentType,
+            bytes: att.bytes!,
+            toMarkdownFn,
+            deadlineMs,
+          });
+          totalAiMs += conv.aiMs;
+          if (conv.status === "failed") {
+            logEvent(config, {
+              traceId: params.traceId,
+              event: "ai.to_markdown",
+              outcome: "reject",
+              errorCode: conv.errorCode ?? "ai_error",
+              itemId,
+              collection,
+              attachmentCount: kept.length,
+              aiMs: conv.aiMs,
+            });
+          }
+
+          if (conv.markdown !== null) {
+            const perAttJsonBudget = Math.max(0, remainingJsonBudget - 128);
+            const remainingItemMdBytes = Math.max(
+              0,
+              LIMITS.MAX_ITEM_MARKDOWN_BYTES - markdownBytes,
+            );
+            const perAttRawBudget = Math.min(
+              LIMITS.MAX_ATTACHMENT_MARKDOWN_BYTES,
+              remainingItemMdBytes,
+            );
+            const trunc = truncateMarkdownToJsonBudget(
+              conv.markdown,
+              perAttRawBudget,
+              perAttJsonBudget,
+            );
+            const finalStatus = trunc.truncated ? "truncated" : conv.status;
+            descriptors[i].markdown = trunc.text;
+            descriptors[i].markdown_truncated = trunc.truncated;
+            descriptors[i].has_markdown = true;
+            descriptors[i].markdown_status = finalStatus;
+            metadata.attachments[i].has_markdown = true;
+            metadata.attachments[i].markdown_status = finalStatus;
+            remainingJsonBudget = Math.max(0, remainingJsonBudget - trunc.jsonBytes - 128);
+            markdownBytes += encoder.encode(trunc.text).byteLength;
+          } else {
+            descriptors[i].markdown = null;
+            descriptors[i].markdown_truncated = false;
+            descriptors[i].has_markdown = false;
+            descriptors[i].markdown_status = conv.status;
+            metadata.attachments[i].has_markdown = false;
+            metadata.attachments[i].markdown_status = conv.status;
+          }
+
           const aad = buildAad({
             alg,
             id: itemId,
@@ -424,7 +516,7 @@ async function sealAndStoreEmail(params: {
         } catch {
           att.bytes = null;
           const blobMs = Date.now() - blobStart;
-          latestSizes = { ...latestSizes, blobMs };
+          latestSizes = { ...latestSizes, blobMs, aiMs: totalAiMs, markdownBytes };
           await rollbackBlobs(blobStore, uploadedKeys);
           return {
             ok: false,
@@ -435,14 +527,19 @@ async function sealAndStoreEmail(params: {
       }
 
       const blobMs = Date.now() - blobStart;
-      latestSizes = { ...latestSizes, blobMs };
+      const finalContentJson = JSON.stringify(content);
+      const finalContentBytes = encoder.encode(finalContentJson).byteLength;
+      latestSizes = {
+        ...baseSizes,
+        contentBytes: finalContentBytes,
+        attachmentBytes,
+        markdownBytes,
+        aiMs: totalAiMs,
+        blobMs,
+      };
 
       if (collection === "vault") {
-        const sealedBody = await sealVaultBody(
-          sealKey,
-          itemId,
-          JSON.stringify(content),
-        );
+        const sealedBody = await sealVaultBody(sealKey, itemId, finalContentJson);
         const sealedSummary = await sealVaultSummary(
           sealKey,
           itemId,
@@ -461,11 +558,7 @@ async function sealAndStoreEmail(params: {
           body: sealedBody,
         };
       } else {
-        const sealedBody = await sealInboxBody(
-          sealKey,
-          itemId,
-          JSON.stringify(content),
-        );
+        const sealedBody = await sealInboxBody(sealKey, itemId, finalContentJson);
         putInput = {
           id: itemId,
           collection: "inbox",
@@ -641,6 +734,9 @@ export async function importRawEml(
     doStub,
     blobStore,
     baseSizes: { rawSize, parseMs },
+    toMarkdownFn: params.toMarkdownFn,
+    deadlineMs: params.deadlineMs,
+    traceId: params.traceId,
   });
 
   if (!result.ok) {
@@ -1043,6 +1139,11 @@ export async function handleEmail(
     }
 
     // Unwrap empty-body message/rfc822 forwards (Thunderbird "Forward as Attachment") 1 level deep.
+    const toMarkdownFn =
+      deps?.toMarkdownFn ??
+      (env.AI ? createWorkersAiToMarkdown(env.AI) : undefined);
+    const sharedDeadlineMs = Date.now() + LIMITS.TO_MARKDOWN_TOTAL_BUDGET_MS;
+
     const unwrappedParts = extractUnwrappableEmlParts(email);
     if (unwrappedParts !== null) {
       email.attachments.length = 0;
@@ -1055,6 +1156,8 @@ export async function handleEmail(
       let firstErrorCode: string | undefined;
       let totalContentBytes = 0;
       let totalAttachmentBytes = 0;
+      let totalMarkdownBytes = 0;
+      let totalAiMs = 0;
       let totalParseMs = parseMs;
       let totalBlobMs = 0;
 
@@ -1069,6 +1172,9 @@ export async function handleEmail(
           doStub,
           blobStore,
           vaultPublicKeyJwk,
+          toMarkdownFn,
+          deadlineMs: sharedDeadlineMs,
+          traceId,
         };
         partBytes = null;
 
@@ -1076,13 +1182,17 @@ export async function handleEmail(
         totalParseMs += partResult.sizes.parseMs ?? 0;
         totalContentBytes += partResult.sizes.contentBytes ?? 0;
         totalAttachmentBytes += partResult.sizes.attachmentBytes ?? 0;
+        totalMarkdownBytes += partResult.sizes.markdownBytes ?? 0;
+        totalAiMs += partResult.sizes.aiMs ?? 0;
         totalBlobMs += partResult.sizes.blobMs ?? 0;
         latestSizes = {
           rawSize: totalBytes,
           headerBytes: headerBytesLen,
           contentBytes: totalContentBytes,
           attachmentBytes: totalAttachmentBytes,
+          markdownBytes: totalMarkdownBytes,
           parseMs: totalParseMs,
+          aiMs: totalAiMs,
           blobMs: totalBlobMs,
         };
 
@@ -1141,7 +1251,9 @@ export async function handleEmail(
         headerBytes: headerBytesLen,
         contentBytes: totalContentBytes,
         attachmentBytes: totalAttachmentBytes,
+        markdownBytes: totalMarkdownBytes,
         parseMs: totalParseMs,
+        aiMs: totalAiMs,
         blobMs: totalBlobMs,
         durationMs: Date.now() - startedAt,
       });
@@ -1168,6 +1280,9 @@ export async function handleEmail(
       doStub,
       blobStore,
       baseSizes: latestSizes,
+      toMarkdownFn,
+      deadlineMs: sharedDeadlineMs,
+      traceId,
     });
     latestSizes = storeResult.sizes;
     if (!storeResult.ok) {
@@ -1187,7 +1302,9 @@ export async function handleEmail(
       headerBytes: headerBytesLen,
       contentBytes: latestSizes.contentBytes,
       attachmentBytes: latestSizes.attachmentBytes,
+      markdownBytes: latestSizes.markdownBytes ?? 0,
       parseMs,
+      aiMs: latestSizes.aiMs ?? 0,
       blobMs: latestSizes.blobMs ?? 0,
       durationMs: Date.now() - startedAt,
     });

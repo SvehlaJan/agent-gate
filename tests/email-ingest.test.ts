@@ -34,6 +34,7 @@ let seq = 0;
 function makeTestEnv(overrides: Partial<Env> = {}): Env {
   return {
     ...typedEnv,
+    AI: undefined,
     NOTIFY_ON_ERRORS: "false",
     LOG_ENABLED: "true",
     ...overrides,
@@ -381,12 +382,16 @@ describe("handleEmail (Task 6)", () => {
         filename: "trip.ics",
         content_type: "text/calendar",
         size: icsBytes.byteLength,
+        has_markdown: true,
+        markdown_status: "inline_text",
       },
       {
         index: 1,
         filename: "receipt.pdf",
         content_type: "application/pdf",
         size: pdfBytes.byteLength,
+        has_markdown: false,
+        markdown_status: "failed",
       },
     ]);
 
@@ -978,7 +983,7 @@ describe("handleEmail (Task 6)", () => {
     await handleEmail(m2.message, testEnv, makeCtx(), { blobStore: blobs, doStub });
     expect(m2.getRejected()).toBe("Message rejected");
     expect(blobs.putCalls).toHaveLength(1); // no extra blob uploaded
-    expect(loggedLines[0].errorCode).toBe("duplicate_message_id");
+    expect(loggedLines.find((l) => l.event === "email.ingest")?.errorCode).toBe("duplicate_message_id");
   });
 
   it("rolls back already-uploaded blobs when a subsequent blobStore.put fails", async () => {
@@ -1029,7 +1034,7 @@ describe("handleEmail (Task 6)", () => {
     expect(blobs.putCalls).toHaveLength(3);
     expect(blobs.deleteCalls).toEqual([blobs.putCalls[0], blobs.putCalls[1]]);
     expect(blobs.store.size).toBe(0);
-    expect(loggedLines[0].errorCode).toBe("blob_put_failed");
+    expect(loggedLines.find((l) => l.event === "email.ingest")?.errorCode).toBe("blob_put_failed");
     expect(fetchFn).toHaveBeenCalledTimes(1);
 
     const count = await runInDurableObject(doStub, async (_instance, state) => {
@@ -1085,7 +1090,7 @@ describe("handleEmail (Task 6)", () => {
     expect(blobs.putCalls).toHaveLength(2);
     expect(blobs.deleteCalls).toEqual([...blobs.putCalls]);
     expect(blobs.store.size).toBe(0);
-    expect(loggedLines[0].errorCode).toBe("store_failed");
+    expect(loggedLines.find((l) => l.event === "email.ingest")?.errorCode).toBe("store_failed");
 
     // Case 2: putItem returns duplicate_message_id race
     loggedLines = [];
@@ -1120,7 +1125,7 @@ describe("handleEmail (Task 6)", () => {
     expect(blobs2.putCalls).toHaveLength(1);
     expect(blobs2.deleteCalls).toEqual([...blobs2.putCalls]);
     expect(blobs2.store.size).toBe(0);
-    expect(loggedLines[0].errorCode).toBe("duplicate_message_id");
+    expect(loggedLines.find((l) => l.event === "email.ingest")?.errorCode).toBe("duplicate_message_id");
   });
 
   it("ignores Telegram fetch errors so ingest still rejects cleanly", async () => {
@@ -1326,7 +1331,7 @@ describe("handleEmail (Task 6)", () => {
 
     expect(getRejected()).toBe("Message rejected");
     expect(blobs.putCalls).toHaveLength(0);
-    expect(loggedLines[0].errorCode).toBe("internal_error");
+    expect(loggedLines.find((l) => l.event === "email.ingest")?.errorCode).toBe("internal_error");
     expect(fetchFn).toHaveBeenCalledTimes(1);
   });
 
@@ -1386,7 +1391,7 @@ describe("handleEmail (Task 6)", () => {
     expect(blobs.putCalls).toHaveLength(2);
     expect(blobs.deleteCalls).toEqual([...blobs.putCalls]);
     expect(blobs.store.size).toBe(0);
-    expect(loggedLines[0].errorCode).toBe("internal_error");
+    expect(loggedLines.find((l) => l.event === "email.ingest")?.errorCode).toBe("internal_error");
     expect(fetchFn).toHaveBeenCalledTimes(1);
   });
 
@@ -1400,7 +1405,7 @@ describe("handleEmail (Task 6)", () => {
 
     await expect(handleEmail(message, badEnv, makeCtx())).resolves.toBeUndefined();
     expect(getRejected()).toBe("Message rejected");
-    expect(loggedLines[0].errorCode).toBe("internal_error");
+    expect(loggedLines.find((l) => l.event === "email.ingest")?.errorCode).toBe("internal_error");
   });
 
   it("cancels Telegram alert fetch response body to avoid leaking subrequest connections", async () => {
@@ -1454,7 +1459,7 @@ describe("handleEmail (Task 6)", () => {
 
     await expect(handleEmail(message, badEnv, makeCtx())).resolves.toBeUndefined();
     expect(getRejected()).toBe("Message rejected");
-    expect(loggedLines[0].errorCode).toBe("internal_error");
+    expect(loggedLines.find((l) => l.event === "email.ingest")?.errorCode).toBe("internal_error");
   });
 
   it("trims Telegram alert credentials, skips whitespace-only ones, and passes 5s AbortSignal", async () => {

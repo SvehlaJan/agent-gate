@@ -20,10 +20,11 @@ function baseEnv(overrides: Partial<Env> = {}): Env {
 describe("LIMITS", () => {
   it("matches docs/ARCHITECTURE.md §13 constants", () => {
     expect(LIMITS.HEADER_BYTES).toBe(64 * 1024);
-    expect(LIMITS.MAX_CONTENT_BYTES).toBe(2 * 1024 * 1024);
+    expect(LIMITS.MAX_RAW_CONTENT_BYTES).toBe(2 * 1024 * 1024);
+    expect(LIMITS.MAX_CONTENT_BYTES).toBe(4 * 1024 * 1024);
+    expect(LIMITS.MAX_RELEASE_TEXT_BYTES).toBe(4 * 1024 * 1024);
     expect(LIMITS.MAX_ATTACHMENT_BYTES).toBe(10 * 1024 * 1024);
     expect(LIMITS.INLINE_ATTACHMENT_BYTES).toBe(128 * 1024);
-    expect(LIMITS.INLINE_ATTACHMENT_TOTAL_BYTES).toBe(512 * 1024);
     expect(LIMITS.DROP_CID_IMAGE_BYTES).toBe(50 * 1024);
     expect(LIMITS.MAX_SUBJECT_CHARS).toBe(500);
     expect(LIMITS.MAX_FILENAME_CHARS).toBe(255);
@@ -387,6 +388,10 @@ describe("logEvent", () => {
         attachmentBytes: 2048,
         parseMs: 12,
         blobMs: 34,
+        aiMs: 55,
+        scannedCount: 10,
+        redactionCount: 4,
+        markdownBytes: 2048,
         durationMs: 56,
         status: 400,
         ipTag: "0123abcd",
@@ -403,6 +408,9 @@ describe("logEvent", () => {
         rawIp: "198.51.100.20",
         headerValues: "dmarc=pass",
         storageSecret: "r2-secret",
+        piiProfile: "secret-profile",
+        pattern: "Jan* Novak*",
+        xGateMeta: "base64-secret-meta",
       },
     );
 
@@ -431,6 +439,10 @@ describe("logEvent", () => {
       attachmentBytes: 2048,
       parseMs: 12,
       blobMs: 34,
+      aiMs: 55,
+      scannedCount: 10,
+      redactionCount: 4,
+      markdownBytes: 2048,
       durationMs: 56,
       status: 400,
       ipTag: "0123abcd",

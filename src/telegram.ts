@@ -1,20 +1,28 @@
 import type { GateDO } from "./gate-do";
 import { logEvent } from "./log";
-import type { AppConfig } from "./types";
+import type { AccessRequestKind, AppConfig } from "./types";
 
 /**
  * Formats a minimal Telegram approval ping (docs/ARCHITECTURE.md §10).
- * Never includes reason, subjects, senders, filenames, or content.
+ * Never includes reason, item IDs, subjects, senders, filenames, or content.
  */
 export function formatApprovalPingText(
   publicBaseUrl: string,
   agentId: string,
   tags: string[],
   requestId: string,
+  opts?: { kind?: AccessRequestKind; raw?: boolean; itemCount?: number },
 ): string {
+  const kind = opts?.kind ?? "vault";
+  if (kind === "inbox_raw") {
+    const count = opts?.itemCount ?? 0;
+    const noun = count === 1 ? "item" : "items";
+    return `🔓 ${agentId} requests raw inbox access (${count} ${noun}) → ${publicBaseUrl}/approve/${requestId} (15 min)`;
+  }
   const tagSegment =
     tags.length > 0 ? `[tags: ${tags.join(", ")}]` : "[tags: all]";
-  return `🔐 ${agentId} requests vault access ${tagSegment} → ${publicBaseUrl}/approve/${requestId} (15 min)`;
+  const rawSegment = opts?.raw ? " [RAW]" : "";
+  return `🔐 ${agentId} requests vault access${rawSegment} ${tagSegment} → ${publicBaseUrl}/approve/${requestId} (15 min)`;
 }
 
 export async function sendApprovalPing(
@@ -24,12 +32,20 @@ export async function sendApprovalPing(
     agentId: string;
     tags: string[];
     requestId: string;
+    kind?: AccessRequestKind;
+    raw?: boolean;
+    itemCount?: number;
   },
   fetchFn: typeof fetch = fetch,
 ): Promise<{ ok: true } | { ok: false; errorCode: string }> {
   const startedAt = Date.now();
   const botToken = config.telegramBotToken.trim();
   const chatId = config.telegramChatId.trim();
+  const logCounts =
+    params.kind === "inbox_raw"
+      ? { itemCount: params.itemCount ?? 0 }
+      : { tagCount: params.tags.length };
+
   if (!botToken || !chatId) {
     logEvent(config, {
       traceId: params.traceId,
@@ -38,7 +54,7 @@ export async function sendApprovalPing(
       errorCode: "telegram_not_configured",
       agentId: params.agentId,
       requestId: params.requestId,
-      tagCount: params.tags.length,
+      ...logCounts,
       durationMs: Date.now() - startedAt,
     });
     return { ok: false, errorCode: "telegram_not_configured" };
@@ -49,6 +65,7 @@ export async function sendApprovalPing(
     params.agentId,
     params.tags,
     params.requestId,
+    { kind: params.kind, raw: params.raw, itemCount: params.itemCount },
   );
 
   let status: number | undefined;
@@ -76,7 +93,7 @@ export async function sendApprovalPing(
         errorCode: "telegram_http_error",
         agentId: params.agentId,
         requestId: params.requestId,
-        tagCount: params.tags.length,
+        ...logCounts,
         status,
         durationMs: Date.now() - startedAt,
       });
@@ -91,7 +108,7 @@ export async function sendApprovalPing(
         errorCode: "telegram_api_error",
         agentId: params.agentId,
         requestId: params.requestId,
-        tagCount: params.tags.length,
+        ...logCounts,
         status,
         durationMs: Date.now() - startedAt,
       });
@@ -104,7 +121,7 @@ export async function sendApprovalPing(
       outcome: "ok",
       agentId: params.agentId,
       requestId: params.requestId,
-      tagCount: params.tags.length,
+      ...logCounts,
       status,
       durationMs: Date.now() - startedAt,
     });
@@ -117,7 +134,7 @@ export async function sendApprovalPing(
       errorCode: "telegram_network_error",
       agentId: params.agentId,
       requestId: params.requestId,
-      tagCount: params.tags.length,
+      ...logCounts,
       status,
       durationMs: Date.now() - startedAt,
     });

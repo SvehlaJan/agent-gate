@@ -31,6 +31,7 @@ const PUBLIC_ORIGIN = "http://127.0.0.1:3000";
 function makeEnv(overrides: Partial<Env> = {}): Env {
   return {
     ...typedEnv,
+    AI: undefined,
     PUBLIC_BASE_URL: PUBLIC_ORIGIN,
     NOTIFY_ON_ERRORS: "true",
     ...overrides,
@@ -413,20 +414,23 @@ describe("POST /api/import/eml happy path, dedup, dates, logging & UI", () => {
 
     // Allowlist-only log check: no subject, sender, filename, tags, or body leaked
     const logLines = logSpy.mock.calls.map((c) => String(c[0]));
-    expect(logLines.length).toBe(1);
-    const logged = JSON.parse(logLines[0]) as Record<string, unknown>;
+    const importLine = logLines.find((l) => l.includes('"event":"items.import"'));
+    expect(importLine).toBeDefined();
+    const logged = JSON.parse(importLine!) as Record<string, unknown>;
     expect(logged.event).toBe("items.import");
     expect(logged.outcome).toBe("ok");
     expect(logged.collection).toBe("inbox");
     expect(logged.attachmentCount).toBe(1);
-    expect(logLines[0]).not.toContain("Purchase #9001");
-    expect(logLines[0]).not.toContain("alza.example");
-    expect(logLines[0]).not.toContain("alza-9001.pdf");
-    expect(logLines[0]).not.toContain("purchases");
+    for (const line of logLines) {
+      expect(line).not.toContain("Purchase #9001");
+      expect(line).not.toContain("alza.example");
+      expect(line).not.toContain("alza-9001.pdf");
+      expect(line).not.toContain("purchases");
+    }
 
-    // Verify inbox_list filtering by original 2023 date
+    // Verify inbox_search filtering by original 2023 date
     const list2023 = await mcpCall(
-      "inbox_list",
+      "inbox_search",
       {
         tags: ["alza"],
         since: "2023-05-01T00:00:00Z",
@@ -436,10 +440,8 @@ describe("POST /api/import/eml happy path, dedup, dates, logging & UI", () => {
     );
     expect(list2023.items).toHaveLength(1);
     expect(list2023.items[0].id).toBe(created.id);
-    expect(list2023.items[0].metadata.from).toBe("Alza.cz <orders@alza.example>");
-    expect(list2023.items[0].metadata.forwarded_date).toBe(
-      "2023-05-10T09:30:00.000Z",
-    );
+    expect(list2023.items[0].sender).toBe("Alza.cz <orders@alza.example>");
+    expect(list2023.items[0].date).toBe("2023-05-10T09:30:00.000Z");
 
     // Verify R2 holds ciphertext, not plaintext PDF bytes
     const storedBlob = await blobs.get(`inbox/${created.id}/0`);
@@ -619,18 +621,12 @@ describe("POST /api/import/eml happy path, dedup, dates, logging & UI", () => {
     expect(r2.status).toBe(201);
     const j2 = (await r2.json()) as { id: string };
 
-    const listed = await mcpCall("inbox_list", { limit: 10 }, testEnv);
-    const byId = new Map<string, { metadata: ItemMetadata }>(
-      listed.items.map((it: { id: string; metadata: ItemMetadata }) => [
-        it.id,
-        it,
-      ]),
+    const listed = await mcpCall("inbox_search", { limit: 10 }, testEnv);
+    const byId = new Map<string, { date: string }>(
+      listed.items.map((it: { id: string; date: string }) => [it.id, it]),
     );
-    expect(byId.get(j1.id)?.metadata.forwarded_date).toBe(
-      "2026-12-23T15:02:28.000Z",
-    );
-    expect(byId.get(j2.id)?.metadata.forwarded_date).toBeNull();
-    expect(byId.get(j2.id)?.metadata.date.startsWith("1985-")).toBe(false);
+    expect(byId.get(j1.id)?.date).toBe("2026-12-23T15:02:28.000Z");
+    expect(byId.get(j2.id)?.date.startsWith("1985-")).toBe(false);
   });
 
   it("rejects headerless/non-email payloads and handles aborted streams without Telegram alerts", async () => {
@@ -733,12 +729,10 @@ describe("POST /api/import/eml happy path, dedup, dates, logging & UI", () => {
     expect(blobs.data.size).toBe(1);
     expect(blobs.data.has(`inbox/${created.id}/0`)).toBe(true);
 
-    const listed = await mcpCall("inbox_list", { limit: 10 }, testEnv);
-    expect(listed.items[0].metadata.forwarded_from).toBe(
-      "Cool Shop <billing@coolshop.example>",
-    );
-    expect(listed.items[0].metadata.attachments).toHaveLength(1);
-    expect(listed.items[0].metadata.attachments[0].filename).toBe("receipt.pdf");
+    const listed = await mcpCall("inbox_search", { limit: 10 }, testEnv);
+    expect(listed.items[0].sender).toBe("Cool Shop <billing@coolshop.example>");
+    expect(listed.items[0].attachments).toHaveLength(1);
+    expect(listed.items[0].attachments[0].filename).toBe("receipt.pdf");
   });
 
   it("enforces post-parse limits and rolls back blobs + alerts Telegram on blob_put_failed", async () => {

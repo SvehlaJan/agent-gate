@@ -1,13 +1,13 @@
 # agent-gate
 
-A mail drop and human-approved vault through which AI agents receive the owner's forwarded email and, later, uploaded documents, while sensitive items stay unreadable until the owner approves their release.
+A mail drop and human-approved vault through which AI agents receive the owner's forwarded email and uploaded documents as PII-anonymized Markdown, while sensitive items and raw un-anonymized files stay unreadable until the owner approves their release.
 
 ## Language
 
 ### Items
 
 **Item**:
-One stored message (or, later, document) belonging to exactly one Collection and carrying zero or more Tags.
+One stored email or uploaded document (`kind: "email" | "document"`) belonging to exactly one Collection and carrying zero or more Tags.
 _Avoid_: Record, entry, vault item (when it may be in the inbox)
 
 **Collection**:
@@ -59,19 +59,19 @@ _Avoid_: Server key (ambiguous)
 ### Access
 
 **Access Request**:
-An agent's short-lived ask for Vault access, carrying a reason and optional Tags.
+An agent's short-lived ask for either Vault access (`kind: "vault"`, carrying a reason, optional Tags, date hints, and optional `raw: true`) or raw Inbox access (`kind: "inbox_raw"`, requesting un-anonymized text, raw HTML, or attachments for 1..10 Inbox Items).
 _Avoid_: Ticket, approval request, permission prompt
 
 **Approval**:
-The Approver's decision on an Access Request: either the set of Vault Items picked for release, or a denial.
+The Approver's decision on an Access Request: either the set of Vault Items (and release mode: anonymized Markdown or raw) or Inbox Item parts picked for release, or a denial.
 _Avoid_: Grant, consent, pre-approval
 
 **Release**:
-The short-lived, in-memory delivery of approved Vault Items (text bodies plus 32-byte Item Keys for attachment decryption) to the requesting agent; after first read it stays available for a hard 30-second redelivery grace window (never extended), then is deleted from RAM and SQLite.
+The short-lived, in-memory delivery of approved Items to the requesting agent (for Vault Markdown releases, `itemKey` is verified and immediately zeroed before committing to `GateDO` RAM; for raw releases, selected attachment descriptors and optional Vault Item Keys stay in RAM only); after first read it stays available for a hard 30-second redelivery grace window (never extended), then is deleted from RAM and SQLite.
 _Avoid_: Cached read, session grant
 
 **Download Token**:
-A random 256-bit, strictly single-use capability URL token (`/d/:token`, 3-minute TTL) in `GateDO` RAM through which an agent downloads one decrypted binary or large attachment from blob storage without exposing its bearer token to shell commands.
+A random 256-bit, strictly single-use capability URL token (`/d/:token`, 3-minute TTL) in `GateDO` RAM minted only on approved raw releases (`vault_request({ raw: true })` or `inbox_raw_request`) through which an agent downloads one decrypted attachment from blob storage without exposing its bearer token to shell commands.
 _Avoid_: Pre-signed URL, public link
 
 **Kill Switch**:

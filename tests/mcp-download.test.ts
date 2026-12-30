@@ -146,7 +146,7 @@ async function ingestEmail(opts: {
 }): Promise<void> {
   const { raw } = buildMultipartEmail(opts);
   const { message, rejected } = makeRawEmailMessage(opts.to, raw);
-  await handleEmail(message, typedEnv, makeCtx());
+  await handleEmail(message, { ...typedEnv, AI: undefined }, makeCtx());
   expect(rejected).toEqual([]);
 }
 
@@ -353,7 +353,8 @@ describe("MCP transport, auth, and protocol", () => {
       expect(rpc.result.protocolVersion).toBe(version);
       expect(rpc.result.capabilities.tools).toBeDefined();
       expect(rpc.result.instructions.toLowerCase()).toContain("untrusted");
-      expect(rpc.result.instructions).toContain("tags_list");
+      expect(rpc.result.instructions).toContain("inbox_search");
+      expect(rpc.result.instructions).toContain("access_result");
     }
 
     const fallbackRes = await mcpPost({
@@ -369,7 +370,7 @@ describe("MCP transport, auth, and protocol", () => {
     expect(fallbackRpc.result.protocolVersion).toBe("2025-11-25");
   });
 
-  it("handles ping and returns all 5 annotated tools on tools/list", async () => {
+  it("handles ping and returns all 6 annotated tools on tools/list", async () => {
     const pingRes = await mcpPost({ jsonrpc: "2.0", id: 10, method: "ping" });
     expect(pingRes.status).toBe(200);
     const pingRpc = (await pingRes.json()) as { result: Record<string, unknown> };
@@ -393,33 +394,36 @@ describe("MCP transport, auth, and protocol", () => {
     const names = listRpc.result.tools.map((t) => t.name);
     expect(names).toEqual([
       "tags_list",
-      "inbox_list",
+      "inbox_search",
       "inbox_read",
+      "inbox_raw_request",
       "vault_request",
-      "vault_result",
+      "access_result",
     ]);
 
     const byName = new Map(listRpc.result.tools.map((t) => [t.name, t]));
     expect(byName.get("tags_list")?.annotations.readOnlyHint).toBe(true);
-    expect(byName.get("inbox_list")?.annotations.readOnlyHint).toBe(true);
+    expect(byName.get("inbox_search")?.annotations.readOnlyHint).toBe(true);
     expect(byName.get("inbox_read")?.annotations.readOnlyHint).toBe(true);
+    expect(byName.get("inbox_raw_request")?.annotations.readOnlyHint).toBe(false);
+    expect(byName.get("inbox_raw_request")?.annotations.openWorldHint).toBe(true);
     expect(byName.get("vault_request")?.annotations.readOnlyHint).toBe(false);
     expect(byName.get("vault_request")?.annotations.openWorldHint).toBe(true);
-    expect(byName.get("vault_result")?.annotations.readOnlyHint).toBe(true);
+    expect(byName.get("access_result")?.annotations.readOnlyHint).toBe(true);
   });
 
-  it("returns self-correcting tool errors with traceId for invalid params and Phase 1 vault tools", async () => {
-    const badSince = await callTool("inbox_list", { since: "not-a-date" });
+  it("returns self-correcting tool errors with traceId for invalid params and unconfigured vault tools", async () => {
+    const badSince = await callTool("inbox_search", { since: "not-a-date" });
     expect(badSince.res.status).toBe(200);
     expect(badSince.rpc.result?.isError).toBe(true);
     expect(badSince.payload.traceId).toMatch(/^[0-9a-f]{8}$/);
     expect(String(badSince.payload.hint ?? badSince.payload.error)).toMatch(/ISO/i);
 
-    const rolloverDate = await callTool("inbox_list", { since: "2026-02-31T00:00:00Z" });
+    const rolloverDate = await callTool("inbox_search", { since: "2026-02-31T00:00:00Z" });
     expect(rolloverDate.rpc.result?.isError).toBe(true);
     expect(rolloverDate.payload.traceId).toMatch(/^[0-9a-f]{8}$/);
 
-    const badLimit = await callTool("inbox_list", { limit: 101 });
+    const badLimit = await callTool("inbox_search", { limit: 101 });
     expect(badLimit.rpc.result?.isError).toBe(true);
     expect(badLimit.payload.traceId).toMatch(/^[0-9a-f]{8}$/);
 
@@ -432,9 +436,9 @@ describe("MCP transport, auth, and protocol", () => {
     expect(vaultReq.payload.traceId).toMatch(/^[0-9a-f]{8}$/);
     expect(String(vaultReq.payload.error)).toMatch(/not configured/i);
 
-    const vaultRes = await callTool("vault_result", { request_id: "abc1234567890123456789", wait_seconds: 0 });
-    expect(vaultRes.rpc.result?.isError).toBeUndefined();
-    expect(vaultRes.payload).toEqual({ status: "not_found" });
+    const accessRes = await callTool("access_result", { request_id: "abc1234567890123456789", wait_seconds: 0 });
+    expect(accessRes.rpc.result?.isError).toBeUndefined();
+    expect(accessRes.payload).toEqual({ status: "not_found" });
 
     const unknown = await callTool("does_not_exist", {});
     expect(unknown.rpc.result?.isError).toBe(true);
@@ -457,33 +461,23 @@ describe("MCP transport, auth, and protocol", () => {
   });
 });
 
-describe("Inbox tools, inline attachment budget, and single-use /d/:token", () => {
-  it("ingests newsletter + attachments, filters inbox_list, enforces 512 KB inline budget & UTF-8 fallback, and serves single-use /d/:token", async () => {
+describe("Inbox tools (MCP v2 Markdown-first) and single-use /d/:token", () => {
+  it("ingests newsletter + attachments, filters inbox_search, reads unified attachments without HTML/URLs, and serves single-use /d/:token", async () => {
     const capture = captureLogs();
     const pdfBytes = new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x34, 0x0a, 0xde, 0xad, 0xbe, 0xef]);
     const icsText = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nSUMMARY:Flight\r\nEND:VCALENDAR\r\n";
-    const invalidUtf8Bytes = new Uint8Array([0x68, 0x69, 0x20, 0xff, 0xfe, 0x80]);
 
-    const txtAttachments: AttachmentSpec[] = [];
-    for (let i = 1; i <= 6; i++) {
-      txtAttachments.push({
-        filename: `chunk-${i}.txt`,
-        contentType: "text/plain",
-        bytes: new Uint8Array(100 * 1024).fill(0x41 + i - 1), // 100 KB of 'A'..'F'
-      });
-    }
-
-    const beforeIngestIso = new Date(Date.now() - 10_000).toISOString();
+    const beforeIngestIso = new Date(Date.now() - 86_400_000).toISOString();
 
     await ingestEmail({
       to: "inbox+travel@example.com",
       subject: "Flight confirmation PDF & schedule",
+      date: new Date().toUTCString(),
       text: "Here is your forwarded flight confirmation.\n\n---------- Forwarded message ---------\nFrom: Airline Bookings <bookings@airline.example>\nSubject: Flight",
+      html: "<p>Full HTML content</p>",
       attachments: [
         { filename: "flight.ics", contentType: "text/calendar", bytes: encoder.encode(icsText) },
         { filename: "ticket.pdf", contentType: "application/pdf", bytes: pdfBytes },
-        ...txtAttachments,
-        { filename: "broken-utf8.txt", contentType: "text/plain", bytes: invalidUtf8Bytes },
       ],
     });
 
@@ -493,141 +487,129 @@ describe("Inbox tools, inline attachment budget, and single-use /d/:token", () =
       text: "Short text without attachments.",
     });
 
-    const afterIngestIso = new Date(Date.now() + 10_000).toISOString();
+    const afterIngestIso = new Date(Date.now() + 86_400_000).toISOString();
 
     try {
-      // 1. tags_list counts
+      // 1. tags_list counts + inbox date span
       const tagsRes = await callTool("tags_list", {});
       expect(tagsRes.rpc.result?.isError).toBeUndefined();
-      const inboxTags = (tagsRes.payload.inbox as { total: number; tags: Record<string, number> }).tags;
-      expect(inboxTags.travel).toBeGreaterThanOrEqual(1);
-      expect(inboxTags.digest).toBeGreaterThanOrEqual(1);
+      const inboxInfo = tagsRes.payload.inbox as {
+        total: number;
+        oldest_date: string | null;
+        newest_date: string | null;
+        tags: Record<string, number>;
+      };
+      expect(inboxInfo.tags.travel).toBeGreaterThanOrEqual(1);
+      expect(inboxInfo.tags.digest).toBeGreaterThanOrEqual(1);
+      expect(inboxInfo.oldest_date).toBeTruthy();
+      expect(inboxInfo.newest_date).toBeTruthy();
 
-      // 2. inbox_list filters
-      const travelList = await callTool("inbox_list", {
+      // 2. inbox_search filters & opaque cursor pagination
+      const travelList = await callTool("inbox_search", {
         tags: ["travel"],
-        from: "bookings@airline.example",
-        q: "ticket.pdf",
-        has_attachments: true,
+        query: "ticket.pdf",
         since: beforeIngestIso,
         until: afterIngestIso,
         limit: 10,
       });
       expect(travelList.rpc.result?.isError).toBeUndefined();
-      const travelItems = travelList.payload.items as Array<{ id: string; tags: string[] }>;
+      const travelItems = travelList.payload.items as Array<{
+        id: string;
+        kind: string;
+        sender: string;
+        attachments: Array<{ filename: string }>;
+      }>;
       expect(travelItems).toHaveLength(1);
+      expect(travelItems[0].kind).toBe("email");
+      expect(travelItems[0].sender).toContain("bookings@airline.example");
       const travelId = travelItems[0].id;
 
-      // Pagination via before cursor
-      const page1 = await callTool("inbox_list", { limit: 1 });
+      const page1 = await callTool("inbox_search", { limit: 1 });
       const page1Items = page1.payload.items as Array<{ id: string }>;
       expect(page1Items).toHaveLength(1);
-      const nextBefore = page1.payload.next_before as string;
-      expect(nextBefore).toBe(page1Items[0].id);
+      const nextCursor = page1.payload.next_cursor as string;
+      expect(typeof nextCursor).toBe("string");
 
-      const page2 = await callTool("inbox_list", { limit: 1, before: nextBefore });
+      const page2 = await callTool("inbox_search", { limit: 1, cursor: nextCursor });
       const page2Items = page2.payload.items as Array<{ id: string }>;
       expect(page2Items).toHaveLength(1);
       expect(page2Items[0].id).not.toBe(page1Items[0].id);
 
-      // 3. inbox_read inline attachment decryption + 512 KB total cap + invalid UTF-8 fallback
+      // 3. inbox_read returns unified attachments[], zero raw HTML, zero /d/:token URLs
       const readRes = await callTool("inbox_read", { ids: [travelId] });
       expect(readRes.rpc.result?.isError).toBeUndefined();
       const readItems = readRes.payload.items as Array<{
         id: string;
-        inline_attachments: Array<{
+        markdown: string;
+        has_html: boolean;
+        html?: string;
+        attachments: Array<{
           index: number;
           filename: string;
           content_type: string;
           size: number;
-          text: string;
-        }>;
-        downloadable_attachments: Array<{
-          index: number;
-          filename: string;
-          content_type: string;
-          size: number;
-          download_url: string;
-          expires_in_seconds: number;
-          single_use: true;
+          markdown_status?: string;
+          markdown?: string | null;
+          download_url?: string;
         }>;
       }>;
       expect(readItems).toHaveLength(1);
       const item = readItems[0];
-
-      // Must NOT leak internal DO fields
-      expect("inline_candidates" in item).toBe(false);
+      expect(item.has_html).toBe(true);
+      expect(item.html).toBeUndefined();
       expect(JSON.stringify(item)).not.toContain("blob_key");
-
-      // Inline: flight.ics + chunk-1..chunk-5 (500 KB + 62 bytes <= 512 KB)
-      const inlineNames = item.inline_attachments.map((a) => a.filename);
-      expect(inlineNames).toEqual([
-        "flight.ics",
-        "chunk-1.txt",
-        "chunk-2.txt",
-        "chunk-3.txt",
-        "chunk-4.txt",
-        "chunk-5.txt",
-      ]);
-      expect(item.inline_attachments[0].text.replace(/\r\n/g, "\n")).toBe(
+      expect(JSON.stringify(item)).not.toContain("/d/");
+      expect(item.attachments.map((a) => a.filename)).toEqual(["flight.ics", "ticket.pdf"]);
+      expect(item.attachments[0].markdown_status).toBe("inline_text");
+      expect(item.attachments[0].markdown?.replace(/\r\n/g, "\n")).toBe(
         icsText.replace(/\r\n/g, "\n"),
       );
-      expect(item.inline_attachments[1].text.length).toBe(100 * 1024);
+      expect(item.attachments[0].download_url).toBeUndefined();
+      expect(item.attachments[1].download_url).toBeUndefined();
 
-      // Downloadable: ticket.pdf + chunk-6.txt (overflow) + broken-utf8.txt (fatal UTF-8 failure)
-      const downloadNames = item.downloadable_attachments.map((a) => a.filename).sort();
-      expect(downloadNames).toEqual([
-        "broken-utf8.txt",
-        "chunk-6.txt",
-        "ticket.pdf",
-      ]);
+      // 4. Single-use /d/:token download behavior (HEAD 405, first GET 200, second GET 404)
+      const { buildAad, importAesKey, sealBytes, toBase64Url } = await import("../src/crypto");
+      const aesKey = await importAesKey(new Uint8Array(32), ["encrypt"]);
+      const fakeId = `dl-check-${++seq}`;
+      const blobKey = `inbox/${fakeId}/0`;
+      const aad = buildAad({ alg: "A256GCM", id: fakeId, collection: "inbox", part: "att:0" });
+      const { iv, ciphertext } = await sealBytes(aesKey, pdfBytes, aad);
+      await typedEnv.BLOBS.put(blobKey, ciphertext);
 
-      const pdfDownload = item.downloadable_attachments.find(
-        (a) => a.filename === "ticket.pdf",
-      )!;
-      expect(pdfDownload.single_use).toBe(true);
-      expect(pdfDownload.expires_in_seconds).toBe(180);
-      expect(pdfDownload.download_url).toMatch(/^http:\/\/127\.0\.0\.1:3000\/d\/[A-Za-z0-9_-]{32,128}$/);
+      const minted = await getGateStub().mintDownloadToken({
+        agentId: "agent-alpha",
+        collection: "inbox",
+        blobKey,
+        itemKey: null,
+        iv: toBase64Url(iv),
+        itemId: fakeId,
+        attIndex: 0,
+        filename: "ticket.pdf",
+        contentType: "application/pdf",
+        size: pdfBytes.byteLength,
+      });
 
-      // 4. HEAD /d/:token -> 405 and does NOT burn token
-      const headRes = await SELF.fetch(pdfDownload.download_url, { method: "HEAD" });
+      const headRes = await SELF.fetch(minted.download_url, { method: "HEAD" });
       expect(headRes.status).toBe(405);
       expect(headRes.headers.get("Allow")).toBe("GET");
       expect(headRes.headers.get("Cache-Control")).toBe("no-store");
       expect(headRes.headers.get("X-Content-Type-Options")).toBe("nosniff");
 
-      // 5. First GET /d/:token -> 200 with exact decrypted PDF bytes & security headers
-      const get1 = await SELF.fetch(pdfDownload.download_url, { method: "GET" });
+      const get1 = await SELF.fetch(minted.download_url, { method: "GET" });
       expect(get1.status).toBe(200);
       expect(get1.headers.get("Content-Type")).toBe("application/pdf");
       expect(get1.headers.get("Cache-Control")).toBe("no-store");
       expect(get1.headers.get("X-Content-Type-Options")).toBe("nosniff");
       expect(get1.headers.get("Content-Security-Policy")).toBe("default-src 'none'; sandbox");
       expect(get1.headers.get("Content-Disposition")).toBe('attachment; filename="ticket.pdf"');
-      const downloadedBytes = new Uint8Array(await get1.arrayBuffer());
-      expect(downloadedBytes).toEqual(pdfBytes);
+      expect(new Uint8Array(await get1.arrayBuffer())).toEqual(pdfBytes);
 
-      // 6. Second GET /d/:token -> 404 (single-use burned)
-      const get2 = await SELF.fetch(pdfDownload.download_url, { method: "GET" });
+      const get2 = await SELF.fetch(minted.download_url, { method: "GET" });
       expect(get2.status).toBe(404);
-
-      // 7. Download chunk-6.txt and broken-utf8.txt cleanly
-      const chunk6 = item.downloadable_attachments.find((a) => a.filename === "chunk-6.txt")!;
-      const chunk6Res = await SELF.fetch(chunk6.download_url, { method: "GET" });
-      expect(chunk6Res.status).toBe(200);
-      const chunk6Bytes = new Uint8Array(await chunk6Res.arrayBuffer());
-      expect(chunk6Bytes.byteLength).toBe(100 * 1024);
-      expect(chunk6Bytes[0]).toBe(0x46); // 'F'
-
-      const broken = item.downloadable_attachments.find((a) => a.filename === "broken-utf8.txt")!;
-      const brokenRes = await SELF.fetch(broken.download_url, { method: "GET" });
-      expect(brokenRes.status).toBe(200);
-      expect(new Uint8Array(await brokenRes.arrayBuffer())).toEqual(invalidUtf8Bytes);
 
       // Verify allowlist logging: no tokens, no filenames, no subjects, no emails
       const serializedLogs = JSON.stringify(capture.logs);
-      const pdfToken = pdfDownload.download_url.split("/d/")[1];
-      expect(serializedLogs).not.toContain(pdfToken);
+      expect(serializedLogs).not.toContain(minted.token);
       expect(serializedLogs).not.toContain("ticket.pdf");
       expect(serializedLogs).not.toContain("Flight confirmation");
       expect(serializedLogs).not.toContain("bookings@airline.example");
@@ -641,28 +623,7 @@ describe("Inbox tools, inline attachment budget, and single-use /d/:token", () =
 
   it("sanitizes hostile filename and content-type on /d/:token and enforces Kill Switch (403)", async () => {
     const svgBytes = encoder.encode('<svg xmlns="http://www.w3.org/2000/svg"></svg>');
-    await ingestEmail({
-      to: "inbox+security@example.com",
-      subject: "SVG security check",
-      text: "Testing download sanitization.",
-      attachments: [
-        { filename: "clean.svg", contentType: "image/svg+xml", bytes: svgBytes },
-      ],
-    });
-
-    const listRes = await callTool("inbox_list", { tags: ["security"], limit: 1 });
-    const itemId = (listRes.payload.items as Array<{ id: string }>)[0].id;
-
-    // Fetch raw blob_key + iv via GateDO inboxRead so we can mint a token with hostile filename/contentType
     const stub = getGateStub();
-    const doRead = await stub.inboxRead({ agentId: "agent-alpha", ids: [itemId] });
-    const downloadable = doRead.items[0].downloadable_attachments;
-    // Consume the auto-minted token first to avoid lingering keepalive timers
-    await SELF.fetch(downloadable[0].download_url, { method: "GET" });
-
-    // Re-read blob metadata directly from the DO by checking a non-inline attachment:
-    // Actually we can get blobKey & iv cleanly by inspecting the sealed body in R2 test?
-    // Even simpler: store ciphertext directly in R2 with a known key and mint a hostile token!
     const { buildAad, importAesKey, sealBytes, toBase64Url } = await import("../src/crypto");
     const keyBytes = new Uint8Array(32); // matches vitest.config.ts INBOX_KEY
     const aesKey = await importAesKey(keyBytes, ["encrypt"]);
@@ -795,7 +756,7 @@ describe("Fix Round 1 review regressions", () => {
     });
     expect(put.ok).toBe(true);
 
-    const sameDay = await callTool("inbox_list", {
+    const sameDay = await callTool("inbox_search", {
       tags: ["datecheck"],
       since: "2026-06-15",
       until: "2026-06-15",
@@ -804,7 +765,7 @@ describe("Fix Round 1 review regressions", () => {
     const items = sameDay.payload.items as Array<{ id: string }>;
     expect(items.map((i) => i.id)).toEqual([id]);
 
-    const prevDay = await callTool("inbox_list", {
+    const prevDay = await callTool("inbox_search", {
       tags: ["datecheck"],
       since: "2026-06-14",
       until: "2026-06-14",
@@ -896,11 +857,11 @@ describe("Fix Round 1 review regressions", () => {
     expect(extraTags.payload.traceId).toMatch(/^[0-9a-f]{8}$/);
     expect(String(extraTags.payload.error)).toMatch(/unknown|unexpected|unrecognized/i);
 
-    const extraList = await callTool("inbox_list", { tag: "travel" });
-    expect(extraList.rpc.result?.isError).toBe(true);
-    expect(extraList.payload.traceId).toMatch(/^[0-9a-f]{8}$/);
-    expect(String(extraList.payload.hint)).toContain("tags");
-    expect(String(extraList.payload.hint)).toContain("limit");
+    const extraSearch = await callTool("inbox_search", { tag: "travel" });
+    expect(extraSearch.rpc.result?.isError).toBe(true);
+    expect(extraSearch.payload.traceId).toMatch(/^[0-9a-f]{8}$/);
+    expect(String(extraSearch.payload.hint)).toContain("tags");
+    expect(String(extraSearch.payload.hint)).toContain("limit");
 
     const extraRead = await callTool("inbox_read", {
       ids: ["abc"],
@@ -908,7 +869,7 @@ describe("Fix Round 1 review regressions", () => {
     });
     expect(extraRead.rpc.result?.isError).toBe(true);
     expect(extraRead.payload.traceId).toMatch(/^[0-9a-f]{8}$/);
-    expect(String(extraRead.payload.hint)).toContain("include_html");
+    expect(String(extraRead.payload.hint)).toContain("max_chars");
   });
 });
 
@@ -1059,11 +1020,10 @@ describe("Final fix wave regressions", () => {
     const readRes = await callTool("inbox_read", { ids: [id] });
     expect(readRes.rpc.result?.isError).toBeUndefined();
     const items = readRes.payload.items as Array<{
-      inline_attachments: unknown[];
-      downloadable_attachments: unknown[];
+      attachments: Array<{ download_url?: string }>;
     }>;
     expect(items).toHaveLength(1);
-    expect(items[0].inline_attachments).toEqual([]);
-    expect(items[0].downloadable_attachments).toEqual([]);
+    expect(items[0].attachments).toHaveLength(1);
+    expect(items[0].attachments[0].download_url).toBeUndefined();
   });
 });

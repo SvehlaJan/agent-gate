@@ -1,82 +1,87 @@
 import { DurableObject } from "cloudflare:workers";
-import { LIMITS, parseConfig } from "./config";
-import {
-  fromBase64Url,
-  importAesKey,
-  openInboxBody,
-  openVaultBody,
-  openVaultSummary,
-  toBase64Url,
-} from "./crypto";
-import { isInlineTextAttachment, stripHtmlToText } from "./ingest/forward";
+import { LIMITS } from "./config";
+import { fromBase64Url, toBase64Url } from "./crypto";
+import { computeEffectiveDateMs } from "./date";
 import type {
-  AppConfig,
+  AccessClaimResult,
+  AccessRequestKind,
   ApproveContextResult,
   ApproveItemSummary,
   BulkTagsInput,
   BulkTagsResult,
+  CanonicalAttachment,
+  CanonicalItem,
   Collection,
-  DownloadableAttachment,
+  CommitReleaseInput,
   DownloadTokenMeta,
+  DownloadableSpec,
   Env,
-  InboxBodyPreview,
-  InboxListItem,
-  InboxListParams,
-  InboxListResult,
-  InboxReadDoItem,
-  InboxReadDoResult,
-  InlineCandidateAttachment,
-  ItemContent,
+  InboxCandidateQuery,
+  InboxCandidateResult,
+  InboxCandidateRow,
+  InboxRawRequestParams,
   ItemDeleteInfo,
-  ItemsDeleteInfoResult,
-  ItemHeaders,
+  ItemKind,
   ItemMetadata,
+  ItemsDeleteInfoResult,
   ItemsListEntry,
   ItemsListResult,
   KdfParams,
+  MarkdownStatus,
   MintDownloadTokenInput,
+  PendingRequestMeta,
   PublicDownloadMeta,
   PutItemInput,
-  SealedBodyEnvelope,
+  ReleaseMode,
+  SealedConfigEnvelope,
+  SealedPayload,
   SealedSummaryEnvelope,
-  SubmitDecisionInput,
   SubmitDecisionResult,
   TagsListResult,
   UpdateItemInput,
   UpdateItemResult,
   VaultBodyPreview,
-  VaultClaimResult,
-  VaultReleaseDoItem,
+  VaultRequestParams,
   WrappedPrivateKeyEnvelope,
 } from "./types";
 
-const encoder = new TextEncoder();
-const HTML_STUB_MIN_TRIMMED_CHARS = 200;
 const HOUR_MS = 60 * 60 * 1000;
 
 interface DownloadTokenEntry extends DownloadTokenMeta {
   cancelKeepalive: () => void;
 }
 
+interface MintedUrlMeta {
+  download_url: string;
+  expires_in_seconds: number;
+  single_use: true;
+}
+
 interface ReleaseItemEntry {
   id: string;
-  created_at: number;
+  kind: ItemKind;
+  date: string;
+  ingested_at: string;
   tags: string[];
-  headers: ItemHeaders;
-  forwarded_from: string | null;
-  forwarded_date: string | null;
-  text: string | null;
-  html: string | null;
-  inline_candidates: InlineCandidateAttachment[];
-  pending_downloads: InlineCandidateAttachment[];
-  itemKeyRaw: Uint8Array;
+  sender: string | null;
+  subject: string;
+  markdown_status?: MarkdownStatus;
+  markdown?: string | null;
+  markdown_truncated?: boolean;
+  has_html: boolean;
+  html?: string | null;
+  attachments: CanonicalAttachment[];
+  downloadable_specs: DownloadableSpec[];
+  itemKeyRaw: Uint8Array | null;
 }
 
 interface ReleaseEntry {
   agentId: string;
+  kind: AccessRequestKind;
+  releaseMode: ReleaseMode;
+  collection: Collection;
   items: ReleaseItemEntry[];
-  mintedDownloadUrls: Map<string, DownloadableAttachment[]>;
-  overflowDownloadUrls: Map<string, DownloadableAttachment>;
+  mintedDownloadUrls: Map<string, Map<number, MintedUrlMeta>>;
   expiresAt: number;
   firstReadAt: number | null;
   cancelKeepalive: () => void;
@@ -88,6 +93,9 @@ interface AccessRequestRow extends Record<string, SqlStorageValue> {
   reason: string;
   tags_json: string;
   include_html: number;
+  kind: string;
+  include_raw: number;
+  request_params_json: string | null;
   status: string;
   created_at: number;
   expires_at: number;
@@ -111,13 +119,15 @@ interface VaultBodyRow extends Record<string, SqlStorageValue> {
 interface ItemRow extends Record<string, SqlStorageValue> {
   id: string;
   created_at: number;
+  effective_date_ms: number | null;
   tags_json: string;
   metadata_json: string | null;
 }
 
-interface InboxReadRow extends Record<string, SqlStorageValue> {
+interface SealedInboxRow extends Record<string, SqlStorageValue> {
   id: string;
   created_at: number;
+  effective_date_ms: number | null;
   tags_json: string;
   metadata_json: string | null;
   body_json: string;
@@ -142,6 +152,7 @@ function isDuplicateMessageIdError(err: unknown): boolean {
 /**
  * Single SQLite-backed Durable Object holding the 4 metadata/body/approval/config
  * tables and ephemeral RAM-only state (docs/ARCHITECTURE.md §6).
+ * Strictly crypto-free: never reads INBOX_KEY, decrypts envelopes, or runs anonymize().
  */
 export class GateDO extends DurableObject<Env> {
   private readonly downloadTokens = new Map<string, DownloadTokenEntry>();
@@ -156,8 +167,6 @@ export class GateDO extends DurableObject<Env> {
     Set<(reason?: "disabled") => void>
   >();
   private readonly requestCreations = new Map<string, number[]>();
-  private cachedConfig: AppConfig | null = null;
-  private cachedInboxKey: CryptoKey | null = null;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -202,22 +211,62 @@ export class GateDO extends DurableObject<Env> {
         value TEXT NOT NULL
       );
     `);
+
+    // Idempotent Phase 5B/5C migrations
+    const itemCols = this.ctx.storage.sql
+      .exec<{ name: string }>("PRAGMA table_info(items)")
+      .toArray()
+      .map((c) => c.name);
+    if (!itemCols.includes("effective_date_ms")) {
+      this.ctx.storage.sql.exec(
+        "ALTER TABLE items ADD COLUMN effective_date_ms INTEGER",
+      );
+    }
+    this.ctx.storage.sql.exec(
+      "CREATE INDEX IF NOT EXISTS idx_items_inbox_eff_date ON items (collection, effective_date_ms DESC, id DESC)",
+    );
+
+    // Backfill inbox effective_date_ms only; vault rows MUST remain NULL.
+    const inboxMissing = this.ctx.storage.sql
+      .exec<{ id: string; metadata_json: string | null; created_at: number }>(
+        "SELECT id, metadata_json, created_at FROM items WHERE collection = 'inbox' AND effective_date_ms IS NULL",
+      )
+      .toArray();
+    for (const row of inboxMissing) {
+      const metadata = row.metadata_json
+        ? (JSON.parse(row.metadata_json) as ItemMetadata)
+        : null;
+      const effMs = computeEffectiveDateMs(metadata, row.created_at);
+      this.ctx.storage.sql.exec(
+        "UPDATE items SET effective_date_ms = ? WHERE id = ?",
+        effMs,
+        row.id,
+      );
+    }
+
+    const reqCols = this.ctx.storage.sql
+      .exec<{ name: string }>("PRAGMA table_info(access_requests)")
+      .toArray()
+      .map((c) => c.name);
+    if (!reqCols.includes("kind")) {
+      this.ctx.storage.sql.exec(
+        "ALTER TABLE access_requests ADD COLUMN kind TEXT NOT NULL DEFAULT 'vault'",
+      );
+    }
+    if (!reqCols.includes("include_raw")) {
+      this.ctx.storage.sql.exec(
+        "ALTER TABLE access_requests ADD COLUMN include_raw INTEGER NOT NULL DEFAULT 0",
+      );
+    }
+    if (!reqCols.includes("request_params_json")) {
+      this.ctx.storage.sql.exec(
+        "ALTER TABLE access_requests ADD COLUMN request_params_json TEXT",
+      );
+    }
   }
 
-  private getConfig(): AppConfig {
-    if (!this.cachedConfig) {
-      this.cachedConfig = parseConfig(this.env);
-    }
-    return this.cachedConfig;
-  }
-
-  private async getInboxKey(): Promise<CryptoKey> {
-    if (!this.cachedInboxKey) {
-      this.cachedInboxKey = await importAesKey(this.getConfig().inboxKeyBytes, [
-        "decrypt",
-      ]);
-    }
-    return this.cachedInboxKey;
+  private getPublicBaseUrl(): string {
+    return new URL((this.env.PUBLIC_BASE_URL ?? "").trim()).origin;
   }
 
   private cleanup(nowMs: number = Date.now()): void {
@@ -264,7 +313,7 @@ export class GateDO extends DurableObject<Env> {
   private disposeRelease(requestId: string, entry: ReleaseEntry): void {
     this.releases.delete(requestId);
     for (const item of entry.items) {
-      item.itemKeyRaw.fill(0);
+      item.itemKeyRaw?.fill(0);
     }
     entry.cancelKeepalive();
   }
@@ -274,7 +323,7 @@ export class GateDO extends DurableObject<Env> {
     this.releases.clear();
     for (const [, entry] of entries) {
       for (const item of entry.items) {
-        item.itemKeyRaw.fill(0);
+        item.itemKeyRaw?.fill(0);
       }
       entry.cancelKeepalive();
     }
@@ -326,7 +375,7 @@ export class GateDO extends DurableObject<Env> {
       if (current && current.cancelKeepalive === cancelKeepalive) {
         this.releases.delete(requestId);
         for (const item of current.items) {
-          item.itemKeyRaw.fill(0);
+          item.itemKeyRaw?.fill(0);
         }
         this.ctx.storage.sql.exec(
           "DELETE FROM access_requests WHERE request_id = ? AND status = 'approved'",
@@ -376,7 +425,7 @@ export class GateDO extends DurableObject<Env> {
     meta: MintDownloadTokenInput,
     ttlMs?: number,
   ): { token: string; download_url: string; expires_in_seconds: number } {
-    const { publicBaseUrl } = this.getConfig();
+    const publicBaseUrl = this.getPublicBaseUrl();
     const effectiveTtlMs = Math.max(0, ttlMs ?? LIMITS.DOWNLOAD_TOKEN_TTL_MS);
     const randomBytes = new Uint8Array(32);
     crypto.getRandomValues(randomBytes);
@@ -451,13 +500,18 @@ export class GateDO extends DurableObject<Env> {
     const tagsJson = JSON.stringify(input.tags);
     const bodyJson = JSON.stringify(input.body);
 
+    const effectiveDateMs =
+      input.collection === "inbox"
+        ? computeEffectiveDateMs(input.metadata, input.createdAt)
+        : null;
+
     try {
       this.ctx.storage.transactionSync(() => {
         this.ctx.storage.sql.exec(
           `INSERT INTO items (
             id, collection, tags_json, metadata_json, summary_json,
-            message_id_hmac, attachment_count, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+            message_id_hmac, attachment_count, created_at, effective_date_ms
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           input.id,
           input.collection,
           tagsJson,
@@ -466,6 +520,7 @@ export class GateDO extends DurableObject<Env> {
           input.messageIdHmac,
           input.attachmentCount,
           input.createdAt,
+          effectiveDateMs,
         );
         this.ctx.storage.sql.exec(
           "INSERT INTO item_bodies (item_id, body_json) VALUES (?, ?)",
@@ -501,14 +556,39 @@ export class GateDO extends DurableObject<Env> {
     }
   }
 
+  /**
+   * Returns the opaque INBOX_KEY-sealed anonymizer profile envelope without
+   * decrypting it inside GateDO (stateless Worker owns INBOX_KEY crypto).
+   */
+  async getAnonymizerProfileEnvelope(): Promise<SealedConfigEnvelope | null> {
+    this.cleanup();
+    const raw = this.getConfigValueSync("anonymizer_profile_json");
+    if (!raw) return null;
+    return JSON.parse(raw) as SealedConfigEnvelope;
+  }
+
+  async setAnonymizerProfileEnvelope(
+    envelope: SealedConfigEnvelope,
+  ): Promise<void> {
+    this.cleanup();
+    this.ctx.storage.sql.exec(
+      `INSERT INTO config (key, value) VALUES ('anonymizer_profile_json', ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+      JSON.stringify(envelope),
+    );
+  }
+
   private computeTagsListSync(): TagsListResult {
     const cursor = this.ctx.storage.sql.exec<{
       collection: string;
       tags_json: string;
-    }>("SELECT collection, tags_json FROM items");
+      effective_date_ms: number | null;
+    }>("SELECT collection, tags_json, effective_date_ms FROM items");
 
     let inboxTotal = 0;
     let vaultTotal = 0;
+    let minInboxEffMs: number | null = null;
+    let maxInboxEffMs: number | null = null;
     const inboxTags = new Map<string, number>();
     const vaultTags = new Map<string, number>();
 
@@ -521,8 +601,19 @@ export class GateDO extends DurableObject<Env> {
             : null;
       if (!target) continue;
 
-      if (row.collection === "inbox") inboxTotal++;
-      else vaultTotal++;
+      if (row.collection === "inbox") {
+        inboxTotal++;
+        if (typeof row.effective_date_ms === "number" && Number.isFinite(row.effective_date_ms)) {
+          if (minInboxEffMs === null || row.effective_date_ms < minInboxEffMs) {
+            minInboxEffMs = row.effective_date_ms;
+          }
+          if (maxInboxEffMs === null || row.effective_date_ms > maxInboxEffMs) {
+            maxInboxEffMs = row.effective_date_ms;
+          }
+        }
+      } else {
+        vaultTotal++;
+      }
 
       const tags = JSON.parse(row.tags_json) as string[];
       const seen = new Set<string>();
@@ -534,7 +625,14 @@ export class GateDO extends DurableObject<Env> {
     }
 
     return {
-      inbox: { total: inboxTotal, tags: sortedCounts(inboxTags) },
+      inbox: {
+        total: inboxTotal,
+        oldest_date:
+          minInboxEffMs !== null ? new Date(minInboxEffMs).toISOString() : null,
+        newest_date:
+          maxInboxEffMs !== null ? new Date(maxInboxEffMs).toISOString() : null,
+        tags: sortedCounts(inboxTags),
+      },
       vault: { total: vaultTotal, tags: sortedCounts(vaultTags) },
     };
   }
@@ -544,7 +642,9 @@ export class GateDO extends DurableObject<Env> {
     return this.computeTagsListSync();
   }
 
-  async inboxList(params: InboxListParams = {}): Promise<InboxListResult> {
+  async queryInboxCandidates(
+    params: InboxCandidateQuery,
+  ): Promise<InboxCandidateResult> {
     this.cleanup();
 
     const rawLimit =
@@ -555,141 +655,130 @@ export class GateDO extends DurableObject<Env> {
       LIMITS.INBOX_LIST_MAX_LIMIT,
       Math.max(1, Math.trunc(rawLimit)),
     );
+    const sort = params.sort ?? "date_desc";
 
     const conditions: string[] = ["collection = 'inbox'"];
     const bindings: SqlStorageValue[] = [];
 
-    if (params.before !== undefined) {
-      conditions.push("id < ?");
-      bindings.push(params.before);
+    if (params.since !== undefined) {
+      conditions.push("effective_date_ms >= ?");
+      bindings.push(params.since);
     }
-    if (params.after !== undefined) {
-      conditions.push("id > ?");
-      bindings.push(params.after);
-    }
-    if (params.has_attachments === true) {
-      conditions.push("attachment_count > 0");
-    } else if (params.has_attachments === false) {
-      conditions.push("attachment_count = 0");
+    if (params.until !== undefined) {
+      conditions.push("effective_date_ms <= ?");
+      bindings.push(params.until);
     }
 
-    const sql = `SELECT id, created_at, tags_json, metadata_json
+    let orderBy: string;
+    if (sort === "date_asc") {
+      orderBy = "effective_date_ms ASC, id ASC";
+      if (params.cursor && typeof params.cursor.key === "number") {
+        conditions.push(
+          "(effective_date_ms > ? OR (effective_date_ms = ? AND id > ?))",
+        );
+        bindings.push(params.cursor.key, params.cursor.key, params.cursor.id);
+      }
+    } else if (sort === "ingested_desc") {
+      orderBy = "id DESC";
+      if (params.cursor) {
+        conditions.push("id < ?");
+        bindings.push(params.cursor.id);
+      }
+    } else {
+      orderBy = "effective_date_ms DESC, id DESC";
+      if (params.cursor && typeof params.cursor.key === "number") {
+        conditions.push(
+          "(effective_date_ms < ? OR (effective_date_ms = ? AND id < ?))",
+        );
+        bindings.push(params.cursor.key, params.cursor.key, params.cursor.id);
+      }
+    }
+
+    const sql = `SELECT id, created_at, effective_date_ms, tags_json, metadata_json
       FROM items
       WHERE ${conditions.join(" AND ")}
-      ORDER BY id DESC`;
+      ORDER BY ${orderBy}`;
 
-    const tagSet =
+    const requiredTags =
       params.tags && params.tags.length > 0
-        ? new Set(params.tags.map((t) => t.toLowerCase()))
+        ? params.tags.map((t) => t.toLowerCase())
         : null;
-    const fromNeedle = params.from ? params.from.toLowerCase() : null;
-    const qNeedle = params.q ? params.q.toLowerCase() : null;
+    const excludeSet =
+      params.exclude_tags && params.exclude_tags.length > 0
+        ? new Set(params.exclude_tags.map((t) => t.toLowerCase()))
+        : null;
 
-    const items: InboxListItem[] = [];
+    const rows: InboxCandidateRow[] = [];
     let hasMore = false;
 
     for (const row of this.ctx.storage.sql.exec<ItemRow>(sql, ...bindings)) {
       if (row.metadata_json === null) continue;
       const tags = JSON.parse(row.tags_json) as string[];
-      if (tagSet && !tags.some((t) => tagSet.has(t.toLowerCase()))) {
+      const lowerTags = new Set(tags.map((t) => t.toLowerCase()));
+
+      if (requiredTags && !requiredTags.every((t) => lowerTags.has(t))) {
+        continue;
+      }
+      if (excludeSet && tags.some((t) => excludeSet.has(t.toLowerCase()))) {
         continue;
       }
 
       const metadata = JSON.parse(row.metadata_json) as ItemMetadata;
-      // Filter since/until on effective original date (forwarded_date ?? created_at).
-      if (params.since !== undefined || params.until !== undefined) {
-        const parsedFwd = metadata.forwarded_date
-          ? Date.parse(metadata.forwarded_date)
-          : Number.NaN;
-        const effectiveMs = Number.isFinite(parsedFwd)
-          ? parsedFwd
-          : row.created_at;
-        if (params.since !== undefined && effectiveMs < params.since) continue;
-        if (params.until !== undefined && effectiveMs > params.until) continue;
+      const itemKind: ItemKind = metadata.kind === "document" ? "document" : "email";
+      if (params.kind && itemKind !== params.kind) {
+        continue;
       }
 
-      if (fromNeedle !== null) {
-        const matchForwarded =
-          metadata.forwarded_from?.toLowerCase().includes(fromNeedle) ?? false;
-        const matchFrom = metadata.from.toLowerCase().includes(fromNeedle);
-        if (!matchForwarded && !matchFrom) continue;
-      }
+      const effectiveDateMs =
+        typeof row.effective_date_ms === "number" &&
+        Number.isFinite(row.effective_date_ms)
+          ? row.effective_date_ms
+          : computeEffectiveDateMs(metadata, row.created_at);
 
-      if (qNeedle !== null) {
-        const matchSubject = metadata.subject.toLowerCase().includes(qNeedle);
-        const matchFilename = metadata.attachments.some((att) =>
-          att.filename.toLowerCase().includes(qNeedle),
-        );
-        if (!matchSubject && !matchFilename) continue;
-      }
-
-      items.push({
+      rows.push({
         id: row.id,
         created_at: row.created_at,
+        effective_date_ms: effectiveDateMs,
         tags,
         metadata,
       });
 
-      if (items.length > limit) {
-        items.pop();
+      if (rows.length > limit) {
+        rows.pop();
         hasMore = true;
         break;
       }
     }
 
-    return {
-      items,
-      next_before: hasMore ? items[items.length - 1].id : null,
-    };
+    return { rows, has_more: hasMore };
   }
 
-  async inboxRead(params: {
-    agentId: string;
-    ids: string[];
-    include_html?: boolean;
-  }): Promise<InboxReadDoResult> {
+  async getSealedInboxBodyRows(ids: string[]): Promise<
+    Array<{
+      id: string;
+      created_at: number;
+      effective_date_ms: number;
+      tags: string[];
+      metadata: ItemMetadata | null;
+      body_json: string;
+    }>
+  > {
     this.cleanup();
-
-    if (params.ids.length > LIMITS.INBOX_READ_MAX_IDS) {
-      throw new RangeError(
-        `Too many IDs: maximum is ${LIMITS.INBOX_READ_MAX_IDS}`,
-      );
-    }
-
-    if (!this.isAgentsEnabledSync()) {
-      return { disabled: true, items: [], missing: [], truncated: [] };
-    }
-
-    const uniqueIds: string[] = [];
+    const out: Array<{
+      id: string;
+      created_at: number;
+      effective_date_ms: number;
+      tags: string[];
+      metadata: ItemMetadata | null;
+      body_json: string;
+    }> = [];
     const seen = new Set<string>();
-    for (const id of params.ids) {
-      if (!seen.has(id)) {
-        seen.add(id);
-        uniqueIds.push(id);
-      }
-    }
-
-    const items: InboxReadDoItem[] = [];
-    const missing: string[] = [];
-    const truncated: string[] = [];
-
-    if (uniqueIds.length === 0) {
-      return { items, missing, truncated };
-    }
-
-    const inboxKey = await this.getInboxKey();
-    let cumulativeBytes = 0;
-
-    interface StagedInboxItem {
-      item: InboxReadDoItem;
-      pendingDownloads: InlineCandidateAttachment[];
-    }
-    const staged: StagedInboxItem[] = [];
-
-    for (const id of uniqueIds) {
+    for (const id of ids) {
+      if (seen.has(id)) continue;
+      seen.add(id);
       const rows = this.ctx.storage.sql
-        .exec<InboxReadRow>(
-          `SELECT i.id, i.created_at, i.tags_json, i.metadata_json, b.body_json
+        .exec<SealedInboxRow>(
+          `SELECT i.id, i.created_at, i.effective_date_ms, i.tags_json, i.metadata_json, b.body_json
            FROM items i
            JOIN item_bodies b ON b.item_id = i.id
            WHERE i.id = ? AND i.collection = 'inbox'
@@ -697,120 +786,92 @@ export class GateDO extends DurableObject<Env> {
           id,
         )
         .toArray();
-
-      if (rows.length === 0) {
-        missing.push(id);
-        continue;
-      }
-
-      const row = rows[0];
-      const metadata = row.metadata_json
-        ? (JSON.parse(row.metadata_json) as ItemMetadata)
-        : null;
-      const envelope = JSON.parse(row.body_json) as SealedBodyEnvelope;
-      const contentJson = await openInboxBody(inboxKey, row.id, envelope);
-      const content = JSON.parse(contentJson) as ItemContent;
-      const effectiveForwardedDate =
-        metadata && "forwarded_date" in metadata
-          ? (metadata.forwarded_date ?? null)
-          : (content.forwarded_date ?? null);
-
-      const rawText = content.text;
-      const rawHtml = content.html;
-      const hasNonEmptyHtml = rawHtml !== null && rawHtml.trim().length > 0;
-      const omitHtml =
-        !params.include_html &&
-        rawText !== null &&
-        rawText.trim().length >= HTML_STUB_MIN_TRIMMED_CHARS;
-      const deliveredHtml = omitHtml ? null : rawHtml;
-      const hasHtml = omitHtml && hasNonEmptyHtml;
-
-      const itemBytes =
-        encoder.encode(rawText ?? "").byteLength +
-        encoder.encode(deliveredHtml ?? "").byteLength +
-        encoder.encode(JSON.stringify(content.headers)).byteLength +
-        encoder.encode(content.forwarded_from ?? "").byteLength;
-
-      if (cumulativeBytes + itemBytes > LIMITS.INBOX_READ_MAX_TEXT_BYTES) {
-        truncated.push(row.id);
-        continue;
-      }
-      cumulativeBytes += itemBytes;
-
-      const inlineCandidates: InlineCandidateAttachment[] = [];
-      const pendingDownloads: InlineCandidateAttachment[] = [];
-
-      for (const att of content.attachments) {
-        const descriptor: InlineCandidateAttachment = {
-          index: att.index,
-          filename: att.filename,
-          content_type: att.content_type,
-          size: att.size,
-          blob_key: att.blob_key,
-          iv: att.iv,
-        };
-        if (isInlineTextAttachment(att)) {
-          inlineCandidates.push(descriptor);
-        } else {
-          pendingDownloads.push(descriptor);
-        }
-      }
-
-      staged.push({
-        item: {
+      if (rows.length > 0) {
+        const row = rows[0];
+        const metadata = row.metadata_json
+          ? (JSON.parse(row.metadata_json) as ItemMetadata)
+          : null;
+        const effectiveDateMs =
+          typeof row.effective_date_ms === "number" &&
+          Number.isFinite(row.effective_date_ms)
+            ? row.effective_date_ms
+            : computeEffectiveDateMs(metadata, row.created_at);
+        out.push({
           id: row.id,
           created_at: row.created_at,
+          effective_date_ms: effectiveDateMs,
           tags: JSON.parse(row.tags_json) as string[],
-          content: {
-            headers: content.headers,
-            forwarded_from: content.forwarded_from,
-            forwarded_date: effectiveForwardedDate,
-            text: rawText,
-            html: deliveredHtml,
-          },
-          has_html: hasHtml,
-          inline_candidates: inlineCandidates,
-          downloadable_attachments: [],
-        },
-        pendingDownloads,
-      });
-    }
-
-    // Re-check Kill Switch synchronously after all awaits before minting any tokens
-    if (!this.isAgentsEnabledSync()) {
-      return { disabled: true, items: [], missing: [], truncated: [] };
-    }
-
-    for (const entry of staged) {
-      const downloadableAttachments: DownloadableAttachment[] = [];
-      for (const att of entry.pendingDownloads) {
-        const minted = this.mintDownloadTokenSync({
-          agentId: params.agentId,
-          collection: "inbox",
-          blobKey: att.blob_key,
-          itemKey: null,
-          iv: att.iv,
-          itemId: entry.item.id,
-          attIndex: att.index,
-          filename: att.filename,
-          contentType: att.content_type,
-          size: att.size,
-        });
-        downloadableAttachments.push({
-          index: att.index,
-          filename: att.filename,
-          content_type: att.content_type,
-          size: att.size,
-          download_url: minted.download_url,
-          expires_in_seconds: minted.expires_in_seconds,
-          single_use: true,
+          metadata,
+          body_json: row.body_json,
         });
       }
-      entry.item.downloadable_attachments = downloadableAttachments;
-      items.push(entry.item);
     }
+    return out;
+  }
 
-    return { items, missing, truncated };
+  async getSealedVaultItems(ids: string[]): Promise<
+    Array<{
+      id: string;
+      created_at: number;
+      tags: string[];
+      summary_json: string | null;
+      body_json: string;
+    }>
+  > {
+    this.cleanup();
+    const out: Array<{
+      id: string;
+      created_at: number;
+      tags: string[];
+      summary_json: string | null;
+      body_json: string;
+    }> = [];
+    const seen = new Set<string>();
+    for (const id of ids) {
+      if (seen.has(id)) continue;
+      seen.add(id);
+      const rows = this.ctx.storage.sql
+        .exec<VaultBodyRow>(
+          `SELECT i.id, i.created_at, i.tags_json, i.summary_json, b.body_json
+           FROM items i
+           JOIN item_bodies b ON b.item_id = i.id
+           WHERE i.id = ? AND i.collection = 'vault'
+           LIMIT 1`,
+          id,
+        )
+        .toArray();
+      if (rows.length > 0) {
+        const r = rows[0];
+        out.push({
+          id: r.id,
+          created_at: r.created_at,
+          tags: JSON.parse(r.tags_json) as string[],
+          summary_json: r.summary_json,
+          body_json: r.body_json,
+        });
+      }
+    }
+    return out;
+  }
+
+  async findMissingInboxIds(ids: string[]): Promise<string[]> {
+    this.cleanup();
+    const missing: string[] = [];
+    const seen = new Set<string>();
+    for (const id of ids) {
+      if (seen.has(id)) continue;
+      seen.add(id);
+      const rows = this.ctx.storage.sql
+        .exec<{ hit: number }>(
+          "SELECT 1 AS hit FROM items WHERE id = ? AND collection = 'inbox' LIMIT 1",
+          id,
+        )
+        .toArray();
+      if (rows.length === 0) {
+        missing.push(id);
+      }
+    }
+    return missing;
   }
 
   async mintDownloadToken(
@@ -984,7 +1045,6 @@ export class GateDO extends DurableObject<Env> {
         count: existing.count + 1,
         windowStart: existing.windowStart,
       };
-      // Refresh insertion order for LRU eviction.
       this.authFailures.delete(ipBucket);
       this.authFailures.set(ipBucket, next);
       return {
@@ -1016,10 +1076,12 @@ export class GateDO extends DurableObject<Env> {
   }
 
   async createAccessRequest(input: {
+    kind?: AccessRequestKind;
     agentId: string;
     reason: string;
-    tags: string[];
-    includeHtml: boolean;
+    tags?: string[];
+    includeRaw?: boolean;
+    requestParams?: VaultRequestParams | InboxRawRequestParams | null;
     nowMs?: number;
   }): Promise<
     | { ok: true; requestId: string; expiresAt: number }
@@ -1042,7 +1104,7 @@ export class GateDO extends DurableObject<Env> {
         ok: false,
         errorCode: "vault_not_configured",
         message: "Vault is not configured yet.",
-        hint: "Complete /setup first before calling vault_request.",
+        hint: "Complete /setup first before creating approval requests.",
       };
     }
 
@@ -1057,8 +1119,8 @@ export class GateDO extends DurableObject<Env> {
       return {
         ok: false,
         errorCode: "too_many_pending_agent",
-        message: `Agent already has ${LIMITS.MAX_PENDING_PER_AGENT} pending vault requests.`,
-        hint: "Wait for an existing request to resolve via vault_result instead of creating a new one.",
+        message: `Agent already has ${LIMITS.MAX_PENDING_PER_AGENT} pending access requests.`,
+        hint: "Wait for an existing request to resolve via access_result instead of creating a new one.",
       };
     }
 
@@ -1072,7 +1134,7 @@ export class GateDO extends DurableObject<Env> {
       return {
         ok: false,
         errorCode: "too_many_pending_global",
-        message: `Maximum global pending vault requests (${LIMITS.MAX_PENDING_GLOBAL}) reached.`,
+        message: `Maximum global pending access requests (${LIMITS.MAX_PENDING_GLOBAL}) reached.`,
         hint: "Wait for pending requests to be reviewed before retrying.",
       };
     }
@@ -1082,26 +1144,33 @@ export class GateDO extends DurableObject<Env> {
       return {
         ok: false,
         errorCode: "rate_limited_agent",
-        message: `Hourly vault request limit (${LIMITS.MAX_REQUESTS_PER_AGENT_HOUR}/hour) reached.`,
+        message: `Hourly access request limit (${LIMITS.MAX_REQUESTS_PER_AGENT_HOUR}/hour) reached.`,
         hint: "Pause and ask the owner before issuing further requests.",
       };
     }
 
+    const kind: AccessRequestKind = input.kind ?? "vault";
+    const includeRaw = kind === "inbox_raw" ? true : Boolean(input.includeRaw);
     const idBytes = new Uint8Array(16);
     crypto.getRandomValues(idBytes);
     const requestId = toBase64Url(idBytes);
     const expiresAt = now + LIMITS.REQUEST_TTL_MS;
+    const paramsJson = input.requestParams
+      ? JSON.stringify(input.requestParams)
+      : null;
 
     this.ctx.storage.sql.exec(
       `INSERT INTO access_requests (
         request_id, agent_id, reason, tags_json, include_html,
-        status, created_at, expires_at
-      ) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)`,
+        kind, include_raw, request_params_json, status, created_at, expires_at
+      ) VALUES (?, ?, ?, ?, 0, ?, ?, ?, 'pending', ?, ?)`,
       requestId,
       input.agentId,
       input.reason,
-      JSON.stringify(input.tags),
-      input.includeHtml ? 1 : 0,
+      JSON.stringify(input.tags ?? []),
+      kind,
+      includeRaw ? 1 : 0,
+      paramsJson,
       now,
       expiresAt,
     );
@@ -1130,6 +1199,46 @@ export class GateDO extends DurableObject<Env> {
     }
   }
 
+  async getPendingRequestMeta(
+    requestId: string,
+    nowMs?: number,
+  ): Promise<PendingRequestMeta> {
+    const now = nowMs ?? Date.now();
+    this.cleanup(now);
+
+    const rows = this.ctx.storage.sql
+      .exec<AccessRequestRow>(
+        `SELECT request_id, agent_id, reason, tags_json, include_html, kind, include_raw, request_params_json, status, created_at, expires_at
+         FROM access_requests WHERE request_id = ? LIMIT 1`,
+        requestId,
+      )
+      .toArray();
+    if (rows.length === 0) return { status: "not_found" };
+    const reqRow = rows[0];
+    if (reqRow.status !== "pending" || reqRow.expires_at <= now) {
+      return { status: "gone" };
+    }
+    if (!this.isAgentsEnabledSync()) {
+      return { status: "disabled" };
+    }
+    const kind: AccessRequestKind =
+      reqRow.kind === "inbox_raw" ? "inbox_raw" : "vault";
+    const requestParams = reqRow.request_params_json
+      ? (JSON.parse(reqRow.request_params_json) as
+          | VaultRequestParams
+          | InboxRawRequestParams)
+      : null;
+    return {
+      status: "ok",
+      requestId: reqRow.request_id,
+      agentId: reqRow.agent_id,
+      kind,
+      includeRaw: reqRow.include_raw === 1,
+      requestParams,
+      expiresAt: reqRow.expires_at,
+    };
+  }
+
   async getApproveContext(params: {
     requestId: string;
     all?: boolean;
@@ -1141,7 +1250,7 @@ export class GateDO extends DurableObject<Env> {
 
     const rows = this.ctx.storage.sql
       .exec<AccessRequestRow>(
-        `SELECT request_id, agent_id, reason, tags_json, include_html, status, created_at, expires_at
+        `SELECT request_id, agent_id, reason, tags_json, include_html, kind, include_raw, request_params_json, status, created_at, expires_at
          FROM access_requests WHERE request_id = ? LIMIT 1`,
         params.requestId,
       )
@@ -1154,10 +1263,30 @@ export class GateDO extends DurableObject<Env> {
       return { status: "gone" };
     }
 
+    if (reqRow.kind === "inbox_raw") {
+      const parsed = reqRow.request_params_json
+        ? (JSON.parse(reqRow.request_params_json) as Partial<InboxRawRequestParams>)
+        : {};
+      const requestedIds = Array.isArray(parsed.ids) ? parsed.ids : [];
+      return {
+        status: "ok",
+        kind: "inbox_raw",
+        requestId: reqRow.request_id,
+        agentId: reqRow.agent_id,
+        reason: reqRow.reason,
+        requestedIds,
+        createdAt: reqRow.created_at,
+      };
+    }
+
     const requestTags = JSON.parse(reqRow.tags_json) as string[];
     const filterByTags = !params.all && requestTags.length > 0;
     const tagSet = filterByTags
       ? new Set(requestTags.map((t) => t.toLowerCase()))
+      : null;
+
+    const parsedParams = reqRow.request_params_json
+      ? (JSON.parse(reqRow.request_params_json) as VaultRequestParams)
       : null;
 
     // Reads items ONLY (never touches item_bodies).
@@ -1201,10 +1330,14 @@ export class GateDO extends DurableObject<Env> {
 
     return {
       status: "ok",
+      kind: "vault",
       requestId: reqRow.request_id,
       agentId: reqRow.agent_id,
       reason: reqRow.reason,
       tags: requestTags,
+      since: parsedParams?.since ?? null,
+      until: parsedParams?.until ?? null,
+      raw: reqRow.include_raw === 1,
       createdAt: reqRow.created_at,
       items,
       next_before: hasMore ? items[items.length - 1].id : null,
@@ -1229,24 +1362,67 @@ export class GateDO extends DurableObject<Env> {
     const summaryEnv = JSON.parse(
       rows[0].summary_json,
     ) as SealedSummaryEnvelope;
-    const bodyEnv = JSON.parse(rows[0].body_json) as SealedBodyEnvelope;
+    const bodyEnv = JSON.parse(rows[0].body_json) as { body: SealedPayload };
     return {
       wrappedKey: summaryEnv.wrappedKey,
       body: bodyEnv.body,
     };
   }
 
-  async submitDecision(
-    params: SubmitDecisionInput,
+  async denyAccessRequest(
+    requestId: string,
+    nowMs?: number,
   ): Promise<SubmitDecisionResult> {
-    const now = params.nowMs ?? Date.now();
+    const now = nowMs ?? Date.now();
+    this.cleanup(now);
+
+    const rows = this.ctx.storage.sql
+      .exec<Pick<AccessRequestRow, "status" | "expires_at">>(
+        "SELECT status, expires_at FROM access_requests WHERE request_id = ? LIMIT 1",
+        requestId,
+      )
+      .toArray();
+    if (rows.length === 0) {
+      return {
+        ok: false,
+        status: 404,
+        errorCode: "not_found",
+        message: "Access request not found",
+      };
+    }
+    if (rows[0].status !== "pending" || rows[0].expires_at <= now) {
+      return {
+        ok: false,
+        status: 410,
+        errorCode: "already_resolved",
+        message: "Access request is no longer pending",
+      };
+    }
+
+    this.ctx.storage.sql.exec(
+      "UPDATE access_requests SET status = 'denied', expires_at = ? WHERE request_id = ?",
+      now + LIMITS.RELEASE_TTL_MS,
+      requestId,
+    );
+    this.wakeWaiters(requestId);
+    return { ok: true, decision: "denied" };
+  }
+
+  /**
+   * Commits a pre-verified release prepared by the stateless Worker.
+   * For Markdown vault releases and inbox_raw releases, itemKeyB64Url MUST be null.
+   */
+  async commitRelease(
+    input: CommitReleaseInput,
+  ): Promise<SubmitDecisionResult> {
+    const now = input.nowMs ?? Date.now();
     this.cleanup(now);
 
     const rows = this.ctx.storage.sql
       .exec<AccessRequestRow>(
-        `SELECT request_id, agent_id, reason, tags_json, include_html, status, created_at, expires_at
+        `SELECT request_id, agent_id, reason, tags_json, include_html, kind, include_raw, request_params_json, status, created_at, expires_at
          FROM access_requests WHERE request_id = ? LIMIT 1`,
-        params.requestId,
+        input.requestId,
       )
       .toArray();
     if (rows.length === 0) {
@@ -1266,17 +1442,6 @@ export class GateDO extends DurableObject<Env> {
         message: "Access request is no longer pending",
       };
     }
-
-    if (params.decision === "deny") {
-      this.ctx.storage.sql.exec(
-        "UPDATE access_requests SET status = 'denied', expires_at = ? WHERE request_id = ?",
-        now + LIMITS.RELEASE_TTL_MS,
-        params.requestId,
-      );
-      this.wakeWaiters(params.requestId);
-      return { ok: true, decision: "denied" };
-    }
-
     if (!this.isAgentsEnabledSync()) {
       return {
         ok: false,
@@ -1286,16 +1451,37 @@ export class GateDO extends DurableObject<Env> {
       };
     }
 
-    const submitted = params.items;
-    if (!Array.isArray(submitted) || submitted.length === 0) {
+    const reqKind: AccessRequestKind =
+      reqRow.kind === "inbox_raw" ? "inbox_raw" : "vault";
+    if (reqKind !== input.kind) {
+      return {
+        ok: false,
+        status: 400,
+        errorCode: "kind_mismatch",
+        message: "Release kind does not match access request",
+      };
+    }
+    if (
+      input.kind === "vault" &&
+      input.releaseMode === "raw" &&
+      reqRow.include_raw !== 1
+    ) {
+      return {
+        ok: false,
+        status: 400,
+        errorCode: "raw_not_requested",
+        message: "Raw release is not allowed for a Markdown-only request",
+      };
+    }
+    if (!Array.isArray(input.items) || input.items.length === 0) {
       return {
         ok: false,
         status: 400,
         errorCode: "empty_selection",
-        message: "Select at least one vault item to approve",
+        message: "Select at least one item to approve",
       };
     }
-    if (submitted.length > LIMITS.MAX_RELEASE_ITEMS) {
+    if (input.items.length > LIMITS.MAX_RELEASE_ITEMS) {
       return {
         ok: false,
         status: 400,
@@ -1304,198 +1490,69 @@ export class GateDO extends DurableObject<Env> {
       };
     }
 
-    const seenIds = new Set<string>();
     const releaseItems: ReleaseItemEntry[] = [];
-    let totalTextBytes = 0;
     let committed = false;
-
     try {
-      for (const entry of submitted) {
+      for (const item of input.items) {
+        let itemKeyRaw: Uint8Array | null = null;
         if (
-          !entry ||
-          typeof entry.id !== "string" ||
-          !entry.id.trim() ||
-          typeof entry.itemKey !== "string"
+          input.kind === "vault" &&
+          input.releaseMode === "raw" &&
+          item.itemKeyB64Url !== null
         ) {
-          return {
-            ok: false,
-            status: 400,
-            errorCode: "invalid_item",
-            message: "Each item must include a valid id and base64url itemKey",
-          };
-        }
-        if (seenIds.has(entry.id)) {
-          return {
-            ok: false,
-            status: 400,
-            errorCode: "duplicate_item",
-            message: "Duplicate item IDs are not allowed",
-          };
-        }
-        seenIds.add(entry.id);
-
-        let itemKeyRaw: Uint8Array;
-        try {
-          itemKeyRaw = fromBase64Url(entry.itemKey);
-        } catch {
-          return {
-            ok: false,
-            status: 400,
-            errorCode: "invalid_item_key",
-            message: "itemKey is not valid base64url",
-          };
-        }
-        if (itemKeyRaw.byteLength !== 32) {
-          itemKeyRaw.fill(0);
-          return {
-            ok: false,
-            status: 400,
-            errorCode: "invalid_item_key",
-            message: "itemKey must be exactly 32 bytes",
-          };
-        }
-
-        const itemRows = this.ctx.storage.sql
-          .exec<VaultBodyRow>(
-            `SELECT i.id, i.created_at, i.tags_json, i.summary_json, b.body_json
-             FROM items i
-             JOIN item_bodies b ON b.item_id = i.id
-             WHERE i.id = ? AND i.collection = 'vault'
-             LIMIT 1`,
-            entry.id,
-          )
-          .toArray();
-        if (itemRows.length === 0) {
-          itemKeyRaw.fill(0);
-          return {
-            ok: false,
-            status: 400,
-            errorCode: "invalid_item",
-            message: "Selected item does not exist in vault",
-          };
-        }
-
-        const row = itemRows[0];
-        let content: ItemContent;
-        let effectiveForwardedDate: string | null = null;
-        try {
-          const aesKey = await importAesKey(itemKeyRaw, ["decrypt"]);
-          const bodyEnv = JSON.parse(row.body_json) as SealedBodyEnvelope;
-          const contentJson = await openVaultBody(aesKey, row.id, bodyEnv);
-          content = JSON.parse(contentJson) as ItemContent;
-          effectiveForwardedDate = content.forwarded_date ?? null;
-          // Overlay edited forwarded_date from summary_json without rewriting item_bodies.
-          if (row.summary_json !== null) {
-            try {
-              const sumEnv = JSON.parse(row.summary_json) as SealedSummaryEnvelope;
-              const sumJson = await openVaultSummary(aesKey, row.id, sumEnv);
-              const sumObj = JSON.parse(sumJson) as ItemMetadata;
-              if (sumObj && "forwarded_date" in sumObj) {
-                effectiveForwardedDate = sumObj.forwarded_date ?? null;
-              }
-            } catch {
-              // Keep body forwarded_date if summary_json is corrupted or unreadable.
-            }
+          try {
+            itemKeyRaw = fromBase64Url(item.itemKeyB64Url);
+          } catch {
+            return {
+              ok: false,
+              status: 400,
+              errorCode: "invalid_item_key",
+              message: "itemKey is not valid base64url",
+            };
           }
-        } catch {
-          itemKeyRaw.fill(0);
-          return {
-            ok: false,
-            status: 400,
-            errorCode: "invalid_item_key",
-            message: "Submitted itemKey failed to decrypt vault item body",
-          };
-        }
-
-        const itemTextBytes =
-          encoder.encode(content.text ?? "").byteLength +
-          encoder.encode(content.html ?? "").byteLength +
-          encoder.encode(JSON.stringify(content.headers)).byteLength +
-          encoder.encode(content.forwarded_from ?? "").byteLength;
-        totalTextBytes += itemTextBytes;
-        if (totalTextBytes > LIMITS.MAX_RELEASE_TEXT_BYTES) {
-          itemKeyRaw.fill(0);
-          return {
-            ok: false,
-            status: 400,
-            errorCode: "release_too_large",
-            message: "Approved text bodies exceed the 2 MB release limit",
-          };
-        }
-
-        const inlineCandidates: InlineCandidateAttachment[] = [];
-        const pendingDownloads: InlineCandidateAttachment[] = [];
-        for (const att of content.attachments) {
-          const desc: InlineCandidateAttachment = {
-            index: att.index,
-            filename: att.filename,
-            content_type: att.content_type,
-            size: att.size,
-            blob_key: att.blob_key,
-            iv: att.iv,
-          };
-          if (isInlineTextAttachment(att)) {
-            inlineCandidates.push(desc);
-          } else {
-            pendingDownloads.push(desc);
+          if (itemKeyRaw.byteLength !== 32) {
+            itemKeyRaw.fill(0);
+            return {
+              ok: false,
+              status: 400,
+              errorCode: "invalid_item_key",
+              message: "itemKey must be exactly 32 bytes",
+            };
           }
         }
-
         releaseItems.push({
-          id: row.id,
-          created_at: row.created_at,
-          tags: JSON.parse(row.tags_json) as string[],
-          headers: content.headers,
-          forwarded_from: content.forwarded_from,
-          forwarded_date: effectiveForwardedDate,
-          text: content.text,
-          html: content.html,
-          inline_candidates: inlineCandidates,
-          pending_downloads: pendingDownloads,
+          id: item.id,
+          kind: item.kind,
+          date: item.date,
+          ingested_at: item.ingested_at,
+          tags: item.tags,
+          sender: item.sender,
+          subject: item.subject,
+          markdown_status: item.markdown_status,
+          markdown: item.markdown,
+          markdown_truncated: item.markdown_truncated,
+          has_html: item.has_html,
+          html: item.html,
+          attachments: item.attachments,
+          downloadable_specs:
+            input.releaseMode === "raw" ? item.downloadable_specs : [],
           itemKeyRaw,
         });
       }
 
-      // Re-check request status and Kill Switch synchronously after all awaits before committing.
-      const checkNow = params.nowMs ?? Date.now();
-      if (!this.isAgentsEnabledSync()) {
-        return {
-          ok: false,
-          status: 403,
-          errorCode: "agents_disabled",
-          message: "Agents are disabled",
-        };
-      }
-      const recheck = this.ctx.storage.sql
-        .exec<{ status: string; expires_at: number }>(
-          "SELECT status, expires_at FROM access_requests WHERE request_id = ? LIMIT 1",
-          params.requestId,
-        )
-        .toArray();
-      if (
-        recheck.length === 0 ||
-        recheck[0].status !== "pending" ||
-        recheck[0].expires_at <= checkNow
-      ) {
-        return {
-          ok: false,
-          status: 410,
-          errorCode: "already_resolved",
-          message: "Access request is no longer pending",
-        };
-      }
-
-      const expiresAt = checkNow + LIMITS.RELEASE_TTL_MS;
+      const expiresAt = now + LIMITS.RELEASE_TTL_MS;
       const cancelKeepalive = this.scheduleReleaseKeepalive(
-        params.requestId,
+        input.requestId,
         LIMITS.RELEASE_TTL_MS,
       );
 
-      this.releases.set(params.requestId, {
+      this.releases.set(input.requestId, {
         agentId: reqRow.agent_id,
+        kind: input.kind,
+        releaseMode: input.releaseMode,
+        collection: input.kind === "inbox_raw" ? "inbox" : "vault",
         items: releaseItems,
         mintedDownloadUrls: new Map(),
-        overflowDownloadUrls: new Map(),
         expiresAt,
         firstReadAt: null,
         cancelKeepalive,
@@ -1504,11 +1561,11 @@ export class GateDO extends DurableObject<Env> {
       this.ctx.storage.sql.exec(
         "UPDATE access_requests SET status = 'approved', expires_at = ? WHERE request_id = ?",
         expiresAt,
-        params.requestId,
+        input.requestId,
       );
       committed = true;
 
-      this.wakeWaiters(params.requestId);
+      this.wakeWaiters(input.requestId);
       return {
         ok: true,
         decision: "approved",
@@ -1516,7 +1573,7 @@ export class GateDO extends DurableObject<Env> {
       };
     } finally {
       if (!committed) {
-        for (const it of releaseItems) it.itemKeyRaw.fill(0);
+        for (const it of releaseItems) it.itemKeyRaw?.fill(0);
         releaseItems.length = 0;
       }
     }
@@ -1525,9 +1582,8 @@ export class GateDO extends DurableObject<Env> {
   private claimReleaseSync(params: {
     requestId: string;
     agentId: string;
-    includeHtml?: boolean;
     nowMs?: number;
-  }): VaultClaimResult {
+  }): AccessClaimResult {
     const now = params.nowMs ?? Date.now();
 
     if (!this.isAgentsEnabledSync()) {
@@ -1535,10 +1591,9 @@ export class GateDO extends DurableObject<Env> {
       return { status: "disabled" };
     }
 
-    // Check target request row before bulk cleanup so the first caller after expiry receives "expired".
     const rows = this.ctx.storage.sql
       .exec<AccessRequestRow>(
-        `SELECT request_id, agent_id, reason, tags_json, include_html, status, created_at, expires_at
+        `SELECT request_id, agent_id, reason, tags_json, include_html, kind, include_raw, request_params_json, status, created_at, expires_at
          FROM access_requests WHERE request_id = ? LIMIT 1`,
         params.requestId,
       )
@@ -1578,7 +1633,6 @@ export class GateDO extends DurableObject<Env> {
       return { status: "denied" };
     }
 
-    // status === 'approved'
     const release = this.releases.get(params.requestId);
     if (
       !release ||
@@ -1610,165 +1664,86 @@ export class GateDO extends DurableObject<Env> {
         params.requestId,
       );
 
-      // Pre-budget predictable > 512 KB inline overflows once on first read so grace retries never re-mint URLs.
-      let inlineBudgetRemaining: number = LIMITS.INLINE_ATTACHMENT_TOTAL_BYTES;
-      for (const item of release.items) {
-        const keptInline: InlineCandidateAttachment[] = [];
-        for (const cand of item.inline_candidates) {
-          if (
-            cand.size >= 0 &&
-            cand.size <= LIMITS.INLINE_ATTACHMENT_BYTES &&
-            cand.size <= inlineBudgetRemaining
-          ) {
-            keptInline.push(cand);
-            inlineBudgetRemaining -= cand.size;
-          } else {
-            item.pending_downloads.push(cand);
+      // Only raw releases ever mint single-use /d/:token download URLs.
+      if (release.releaseMode === "raw") {
+        for (const item of release.items) {
+          const urlMap = new Map<number, MintedUrlMeta>();
+          for (const spec of item.downloadable_specs) {
+            const minted = this.mintDownloadTokenSync({
+              agentId: params.agentId,
+              collection: release.collection,
+              blobKey: spec.blob_key,
+              itemKey: item.itemKeyRaw,
+              iv: spec.iv,
+              itemId: item.id,
+              attIndex: spec.index,
+              filename: spec.filename,
+              contentType: spec.content_type,
+              size: spec.size,
+            });
+            urlMap.set(spec.index, {
+              download_url: minted.download_url,
+              expires_in_seconds: minted.expires_in_seconds,
+              single_use: true,
+            });
           }
+          release.mintedDownloadUrls.set(item.id, urlMap);
         }
-        item.inline_candidates = keptInline;
-      }
-
-      for (const item of release.items) {
-        const urls: DownloadableAttachment[] = [];
-        for (const att of item.pending_downloads) {
-          const minted = this.mintDownloadTokenSync({
-            agentId: params.agentId,
-            collection: "vault",
-            blobKey: att.blob_key,
-            itemKey: item.itemKeyRaw,
-            iv: att.iv,
-            itemId: item.id,
-            attIndex: att.index,
-            filename: att.filename,
-            contentType: att.content_type,
-            size: att.size,
-          });
-          urls.push({
-            index: att.index,
-            filename: att.filename,
-            content_type: att.content_type,
-            size: att.size,
-            download_url: minted.download_url,
-            expires_in_seconds: minted.expires_in_seconds,
-            single_use: true,
-          });
-        }
-        release.mintedDownloadUrls.set(item.id, urls);
       }
     }
 
-    const effectiveIncludeHtml =
-      params.includeHtml !== undefined
-        ? params.includeHtml
-        : row.include_html === 1;
-
-    const outItems: VaultReleaseDoItem[] = release.items.map((item) => {
-      const hasNonEmptyHtml =
-        item.html !== null && item.html.trim().length > 0;
-      const omitHtml =
-        !effectiveIncludeHtml &&
-        item.text !== null &&
-        item.text.trim().length >= HTML_STUB_MIN_TRIMMED_CHARS;
-      const deliveredHtml = omitHtml ? null : item.html;
-      const hasHtml = omitHtml && hasNonEmptyHtml;
-
-      return {
+    const outItems: CanonicalItem[] = release.items.map((item) => {
+      const urlMap = release.mintedDownloadUrls.get(item.id);
+      const attachments: CanonicalAttachment[] = item.attachments.map((att) => {
+        const minted = urlMap?.get(att.index);
+        if (!minted) return { ...att };
+        return {
+          ...att,
+          download_url: minted.download_url,
+          expires_in_seconds: minted.expires_in_seconds,
+          single_use: true,
+        };
+      });
+      const out: CanonicalItem = {
         id: item.id,
-        created_at: item.created_at,
+        kind: item.kind,
+        date: item.date,
+        ingested_at: item.ingested_at,
         tags: item.tags,
-        content: {
-          headers: item.headers,
-          forwarded_from: item.forwarded_from,
-          forwarded_date: item.forwarded_date,
-          text: item.text,
-          html: deliveredHtml,
-        },
-        has_html: hasHtml,
-        inline_candidates: item.inline_candidates,
-        downloadable_attachments:
-          release.mintedDownloadUrls.get(item.id) ?? [],
-        itemKeyB64Url:
-          item.inline_candidates.length > 0
-            ? toBase64Url(item.itemKeyRaw)
-            : null,
+        sender: item.sender,
+        subject: item.subject,
+        has_html: item.has_html,
+        attachments,
       };
+      if (item.markdown_status !== undefined) {
+        out.markdown_status = item.markdown_status;
+      }
+      if (item.markdown !== undefined) {
+        out.markdown = item.markdown;
+      }
+      if (item.markdown_truncated !== undefined) {
+        out.markdown_truncated = item.markdown_truncated;
+      }
+      if (item.html !== undefined) {
+        out.html = item.html;
+      }
+      return out;
     });
 
-    return { status: "approved", items: outItems };
-  }
-
-  async claimVaultResult(params: {
-    requestId: string;
-    agentId: string;
-    includeHtml?: boolean;
-    nowMs?: number;
-  }): Promise<VaultClaimResult> {
-    return this.claimReleaseSync(params);
-  }
-
-  /**
-   * Idempotently mints (or returns the cached) single-use download token for an
-   * overflow or fatal-UTF-8 vault attachment during an active release grace window.
-   */
-  async mintOrGetReleaseDownloadToken(params: {
-    requestId: string;
-    agentId: string;
-    itemId: string;
-    attIndex: number;
-    blobKey: string;
-    iv: string;
-    filename: string;
-    contentType: string;
-    size: number;
-  }): Promise<
-    | { ok: true; attachment: DownloadableAttachment }
-    | { ok: false; errorCode: "disabled" | "expired" }
-  > {
-    this.cleanup();
-    if (!this.isAgentsEnabledSync()) {
-      return { ok: false, errorCode: "disabled" };
-    }
-    const release = this.releases.get(params.requestId);
-    if (
-      !release ||
-      release.agentId !== params.agentId ||
-      release.expiresAt <= Date.now()
-    ) {
-      return { ok: false, errorCode: "expired" };
-    }
-    const cacheKey = `${params.itemId}:${params.attIndex}`;
-    const existing = release.overflowDownloadUrls.get(cacheKey);
-    if (existing) {
-      return { ok: true, attachment: existing };
-    }
-    const itemEntry = release.items.find((it) => it.id === params.itemId);
-    if (!itemEntry) {
-      return { ok: false, errorCode: "expired" };
-    }
-    const minted = this.mintDownloadTokenSync({
-      agentId: params.agentId,
-      collection: "vault",
-      blobKey: params.blobKey,
-      itemKey: itemEntry.itemKeyRaw,
-      iv: params.iv,
-      itemId: params.itemId,
-      attIndex: params.attIndex,
-      filename: params.filename,
-      contentType: params.contentType,
-      size: params.size,
-    });
-    const attachment: DownloadableAttachment = {
-      index: params.attIndex,
-      filename: params.filename,
-      content_type: params.contentType,
-      size: params.size,
-      download_url: minted.download_url,
-      expires_in_seconds: minted.expires_in_seconds,
-      single_use: true,
+    return {
+      status: "approved",
+      kind: release.kind,
+      release_mode: release.releaseMode,
+      items: outItems,
     };
-    release.overflowDownloadUrls.set(cacheKey, attachment);
-    return { ok: true, attachment };
+  }
+
+  async claimAccessResult(params: {
+    requestId: string;
+    agentId: string;
+    nowMs?: number;
+  }): Promise<AccessClaimResult> {
+    return this.claimReleaseSync(params);
   }
 
   /**
@@ -1784,7 +1759,6 @@ export class GateDO extends DurableObject<Env> {
     const body = (await request.json()) as {
       requestId: string;
       agentId: string;
-      includeHtml?: boolean;
       waitSeconds: number;
     };
 
@@ -1798,7 +1772,6 @@ export class GateDO extends DurableObject<Env> {
     const initial = this.claimReleaseSync({
       requestId: body.requestId,
       agentId: body.agentId,
-      includeHtml: body.includeHtml,
     });
     if (initial.status !== "pending" || body.waitSeconds <= 0) {
       return new Response(JSON.stringify(initial), {
@@ -1812,48 +1785,48 @@ export class GateDO extends DurableObject<Env> {
       Math.max(0, initial.expires_in_seconds * 1000),
     );
 
-    const wakeReason = await new Promise<"woken" | "timeout" | "abort" | "disabled">(
-      (resolve) => {
-        let settled = false;
-        let timer: ReturnType<typeof setTimeout> | undefined;
+    const wakeReason = await new Promise<
+      "woken" | "timeout" | "abort" | "disabled"
+    >((resolve) => {
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
 
-        const detach = () => {
-          if (timer !== undefined) {
-            clearTimeout(timer);
-            timer = undefined;
-          }
-          request.signal.removeEventListener("abort", onAbort);
-          const set = this.waiters.get(body.requestId);
-          if (set) {
-            set.delete(onNotify);
-            if (set.size === 0) {
-              this.waiters.delete(body.requestId);
-            }
-          }
-        };
-
-        const finish = (outcome: "woken" | "timeout" | "abort" | "disabled") => {
-          if (settled) return;
-          settled = true;
-          detach();
-          resolve(outcome);
-        };
-
-        const onNotify = (reason?: "disabled") => {
-          finish(reason === "disabled" ? "disabled" : "woken");
-        };
-        const onAbort = () => finish("abort");
-
-        let set = this.waiters.get(body.requestId);
-        if (!set) {
-          set = new Set();
-          this.waiters.set(body.requestId, set);
+      const detach = () => {
+        if (timer !== undefined) {
+          clearTimeout(timer);
+          timer = undefined;
         }
-        set.add(onNotify);
-        request.signal.addEventListener("abort", onAbort, { once: true });
-        timer = setTimeout(() => finish("timeout"), waitMs);
-      },
-    );
+        request.signal.removeEventListener("abort", onAbort);
+        const set = this.waiters.get(body.requestId);
+        if (set) {
+          set.delete(onNotify);
+          if (set.size === 0) {
+            this.waiters.delete(body.requestId);
+          }
+        }
+      };
+
+      const finish = (outcome: "woken" | "timeout" | "abort" | "disabled") => {
+        if (settled) return;
+        settled = true;
+        detach();
+        resolve(outcome);
+      };
+
+      const onNotify = (reason?: "disabled") => {
+        finish(reason === "disabled" ? "disabled" : "woken");
+      };
+      const onAbort = () => finish("abort");
+
+      let set = this.waiters.get(body.requestId);
+      if (!set) {
+        set = new Set();
+        this.waiters.set(body.requestId, set);
+      }
+      set.add(onNotify);
+      request.signal.addEventListener("abort", onAbort, { once: true });
+      timer = setTimeout(() => finish("timeout"), waitMs);
+    });
 
     if (wakeReason === "abort" || request.signal.aborted) {
       return new Response(JSON.stringify({ aborted: true }), {
@@ -1872,7 +1845,6 @@ export class GateDO extends DurableObject<Env> {
     const result = this.claimReleaseSync({
       requestId: body.requestId,
       agentId: body.agentId,
-      includeHtml: body.includeHtml,
     });
     return new Response(JSON.stringify(result), {
       status: 200,
@@ -1913,7 +1885,8 @@ export class GateDO extends DurableObject<Env> {
       bindings.push(params.before);
     }
 
-    const where = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+    const where =
+      conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
     const sql = `SELECT id, collection, tags_json, metadata_json, summary_json, attachment_count, created_at
       FROM items
       ${where}
@@ -1978,69 +1951,6 @@ export class GateDO extends DurableObject<Env> {
   }
 
   /**
-   * Inbox-only body preview (returns null for vault or missing IDs).
-   * Overlays metadata_json.forwarded_date and provides a 64 KB linear
-   * tag-stripped fallback when plain text is empty or a short stub.
-   */
-  async getInboxItemBody(itemId: string): Promise<InboxBodyPreview | null> {
-    this.cleanup();
-    const rows = this.ctx.storage.sql
-      .exec<{ id: string; metadata_json: string | null; body_json: string }>(
-        `SELECT i.id, i.metadata_json, b.body_json
-         FROM items i
-         JOIN item_bodies b ON b.item_id = i.id
-         WHERE i.id = ? AND i.collection = 'inbox'
-         LIMIT 1`,
-        itemId,
-      )
-      .toArray();
-    if (rows.length === 0) return null;
-
-    const row = rows[0];
-    const metadata = row.metadata_json
-      ? (JSON.parse(row.metadata_json) as ItemMetadata)
-      : null;
-    const inboxKey = await this.getInboxKey();
-    const envelope = JSON.parse(row.body_json) as SealedBodyEnvelope;
-    const contentJson = await openInboxBody(inboxKey, row.id, envelope);
-    const content = JSON.parse(contentJson) as ItemContent;
-
-    const effectiveForwardedDate =
-      metadata && "forwarded_date" in metadata
-        ? (metadata.forwarded_date ?? null)
-        : (content.forwarded_date ?? null);
-
-    const rawText = content.text ?? null;
-    const rawHtml = content.html ?? null;
-    const hasNonEmptyHtml = rawHtml !== null && rawHtml.trim().length > 0;
-    const plainTrimmedLen = rawText !== null ? rawText.trim().length : 0;
-
-    let previewText: string | null = rawText;
-    let textSource: "plain" | "html_stripped" = "plain";
-    if (plainTrimmedLen < HTML_STUB_MIN_TRIMMED_CHARS && hasNonEmptyHtml) {
-      previewText = stripHtmlToText(rawHtml!, LIMITS.HTML_PREVIEW_MAX_CHARS);
-      textSource = "html_stripped";
-    }
-
-    return {
-      id: row.id,
-      collection: "inbox",
-      headers: content.headers,
-      forwarded_from: content.forwarded_from,
-      forwarded_date: effectiveForwardedDate,
-      text: previewText,
-      text_source: textSource,
-      has_html: hasNonEmptyHtml,
-      attachments: content.attachments.map(({ index, filename, content_type, size }) => ({
-        index,
-        filename,
-        content_type,
-        size,
-      })),
-    };
-  }
-
-  /**
    * Updates tags and/or original date override without modifying item_bodies.
    */
   async updateItem(input: UpdateItemInput): Promise<UpdateItemResult> {
@@ -2052,8 +1962,9 @@ export class GateDO extends DurableObject<Env> {
         tags_json: string;
         metadata_json: string | null;
         summary_json: string | null;
+        created_at: number;
       }>(
-        "SELECT id, collection, tags_json, metadata_json, summary_json FROM items WHERE id = ? LIMIT 1",
+        "SELECT id, collection, tags_json, metadata_json, summary_json, created_at FROM items WHERE id = ? LIMIT 1",
         input.id,
       )
       .toArray();
@@ -2093,10 +2004,12 @@ export class GateDO extends DurableObject<Env> {
       if (input.hasForwardedDate) {
         metadata.forwarded_date = input.forwardedDate ?? null;
       }
+      const effectiveDateMs = computeEffectiveDateMs(metadata, row.created_at);
       this.ctx.storage.sql.exec(
-        "UPDATE items SET tags_json = ?, metadata_json = ? WHERE id = ?",
+        "UPDATE items SET tags_json = ?, metadata_json = ?, effective_date_ms = ? WHERE id = ?",
         JSON.stringify(nextTags),
         JSON.stringify(metadata),
+        effectiveDateMs,
         row.id,
       );
       return {
@@ -2115,7 +2028,8 @@ export class GateDO extends DurableObject<Env> {
           ok: false,
           status: 400,
           errorCode: "plaintext_date_forbidden",
-          message: "Plaintext forwarded_date cannot be set on vault items; re-seal summary client-side",
+          message:
+            "Plaintext forwarded_date cannot be set on vault items; re-seal summary client-side",
         };
       }
       if (row.summary_json === null) {
@@ -2333,7 +2247,7 @@ export class GateDO extends DurableObject<Env> {
         const keptItems: ReleaseItemEntry[] = [];
         for (const it of entry.items) {
           if (it.id === itemId) {
-            it.itemKeyRaw.fill(0);
+            it.itemKeyRaw?.fill(0);
             removedAny = true;
           } else {
             keptItems.push(it);
@@ -2342,11 +2256,6 @@ export class GateDO extends DurableObject<Env> {
         if (removedAny) {
           entry.items = keptItems;
           entry.mintedDownloadUrls.delete(itemId);
-          for (const key of [...entry.overflowDownloadUrls.keys()]) {
-            if (key.startsWith(`${itemId}:`)) {
-              entry.overflowDownloadUrls.delete(key);
-            }
-          }
           if (entry.items.length === 0) {
             this.disposeRelease(requestId, entry);
             this.ctx.storage.sql.exec(

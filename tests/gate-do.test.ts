@@ -170,6 +170,9 @@ describe("GateDO schema & atomic putItem", () => {
         "status",
         "created_at",
         "expires_at",
+        "kind",
+        "include_raw",
+        "request_params_json",
       ]);
 
       const itemCols = state.storage.sql
@@ -185,6 +188,7 @@ describe("GateDO schema & atomic putItem", () => {
         "message_id_hmac",
         "attachment_count",
         "created_at",
+        "effective_date_ms",
       ]);
 
       const indexes = state.storage.sql
@@ -292,6 +296,8 @@ describe("GateDO tagsList", () => {
     expect(res).toEqual({
       inbox: {
         total: 3,
+        oldest_date: "2026-12-01T10:00:00.000Z",
+        newest_date: "2026-12-01T10:00:00.000Z",
         tags: { receipt: 1, travel: 2 },
       },
       vault: {
@@ -302,8 +308,8 @@ describe("GateDO tagsList", () => {
   });
 });
 
-describe("GateDO inboxList", () => {
-  it("returns newest first, excludes vault items, filters accurately, and paginates with before/after/limit", async () => {
+describe("GateDO queryInboxCandidates & tagsList date bounds", () => {
+  it("supports date_desc, date_asc, ingested_desc, AND-match tags, exclude_tags, kind, since/until, and cursor pagination", async () => {
     const stub = freshStub("list");
     const id1 = generateUuidV7(1_700_000_001_000);
     const id2 = generateUuidV7(1_700_000_002_000);
@@ -320,6 +326,7 @@ describe("GateDO inboxList", () => {
           from: "Forwarder <owner@example.com>",
           forwarded_from: "Digest <digest@alpha.org>",
           subject: "Weekly Alpha Digest",
+          forwarded_date: "2024-01-10T00:00:00.000Z",
         },
       }),
     );
@@ -329,9 +336,11 @@ describe("GateDO inboxList", () => {
         createdAt: 1_700_000_002_000,
         tags: ["travel", "booking"],
         metadata: {
-          from: "owner@example.com",
-          forwarded_from: "Airlines <noreply@fly.example>",
+          kind: "document",
+          from: "",
+          forwarded_from: null,
           subject: "Boarding Pass",
+          forwarded_date: "2025-06-01T00:00:00.000Z",
         },
         attachments: [
           {
@@ -349,11 +358,12 @@ describe("GateDO inboxList", () => {
       await makeInboxItem({
         id: id3,
         createdAt: 1_700_000_003_000,
-        tags: ["receipt"],
+        tags: ["receipt", "spam"],
         metadata: {
           from: "special-sender@example.com",
           forwarded_from: null,
           subject: "Hardware Store",
+          forwarded_date: "2023-03-15T00:00:00.000Z",
         },
       }),
     );
@@ -366,55 +376,72 @@ describe("GateDO inboxList", () => {
           from: "owner@example.com",
           forwarded_from: "Hotel <stay@hotels.example>",
           subject: "Reservation Confirmed",
+          forwarded_date: "2024-07-20T00:00:00.000Z",
         },
       }),
     );
     await stub.putItem(makeVaultItem({ id: vaultId, tags: ["travel"] }));
 
-    // All inbox, newest first
-    const all = await stub.inboxList({});
-    expect(all.items.map((i) => i.id)).toEqual([id4, id3, id2, id1]);
-    expect(all.next_before).toBeNull();
+    // tagsList includes inbox oldest/newest effective dates, NEVER vault dates
+    const tags = await stub.tagsList();
+    expect(tags.inbox.total).toBe(4);
+    expect(tags.inbox.oldest_date).toBe("2023-03-15T00:00:00.000Z");
+    expect(tags.inbox.newest_date).toBe("2025-06-01T00:00:00.000Z");
+    expect(tags.vault.total).toBe(1);
+    expect("oldest_date" in tags.vault).toBe(false);
+    expect("newest_date" in tags.vault).toBe(false);
 
-    // Filter tags (any-of)
-    const byTags = await stub.inboxList({ tags: ["receipt", "booking"] });
-    expect(byTags.items.map((i) => i.id)).toEqual([id3, id2]);
+    // Default date_desc ordering uses effective_date_ms (id2 > id4 > id1 > id3)
+    const desc = await stub.queryInboxCandidates({ limit: 10 });
+    expect(desc.rows.map((r) => r.id)).toEqual([id2, id4, id1, id3]);
+    expect(desc.has_more).toBe(false);
 
-    // Filter from (case-insensitive against forwarded_from AND from)
-    expect((await stub.inboxList({ from: "FLY.EXAMPLE" })).items.map((i) => i.id)).toEqual([id2]);
-    expect((await stub.inboxList({ from: "SPECIAL-SENDER" })).items.map((i) => i.id)).toEqual([id3]);
+    // date_asc
+    const asc = await stub.queryInboxCandidates({ sort: "date_asc", limit: 10 });
+    expect(asc.rows.map((r) => r.id)).toEqual([id3, id1, id4, id2]);
 
-    // Filter q (case-insensitive against subject AND attachment filename)
-    expect((await stub.inboxList({ q: "ALPHA" })).items.map((i) => i.id)).toEqual([id1]);
-    expect((await stub.inboxList({ q: "itinerary-2026.pdf" })).items.map((i) => i.id)).toEqual([id2]);
+    // ingested_desc uses UUIDv7 id DESC
+    const ingested = await stub.queryInboxCandidates({ sort: "ingested_desc", limit: 10 });
+    expect(ingested.rows.map((r) => r.id)).toEqual([id4, id3, id2, id1]);
 
-    // Filter since / until against created_at
-    const windowRes = await stub.inboxList({
-      since: 1_700_000_002_000,
-      until: 1_700_000_003_000,
+    // tags is AND-match
+    const andMatch = await stub.queryInboxCandidates({
+      tags: ["travel", "booking"],
+      limit: 10,
     });
-    expect(windowRes.items.map((i) => i.id)).toEqual([id3, id2]);
+    expect(andMatch.rows.map((r) => r.id)).toEqual([id2]);
 
-    // Filter has_attachments
-    expect((await stub.inboxList({ has_attachments: true })).items.map((i) => i.id)).toEqual([id2]);
-    expect((await stub.inboxList({ has_attachments: false })).items.map((i) => i.id)).toEqual([
-      id4,
-      id3,
-      id1,
-    ]);
+    // exclude_tags
+    const noSpam = await stub.queryInboxCandidates({
+      exclude_tags: ["spam"],
+      limit: 10,
+    });
+    expect(noSpam.rows.map((r) => r.id)).toEqual([id2, id4, id1]);
 
-    // Pagination: limit, before, after
-    const page1 = await stub.inboxList({ limit: 2 });
-    expect(page1.items.map((i) => i.id)).toEqual([id4, id3]);
-    expect(page1.next_before).toBe(id3);
+    // kind filter
+    const docsOnly = await stub.queryInboxCandidates({ kind: "document", limit: 10 });
+    expect(docsOnly.rows.map((r) => r.id)).toEqual([id2]);
 
-    const page2 = await stub.inboxList({ before: page1.next_before!, limit: 2 });
-    expect(page2.items.map((i) => i.id)).toEqual([id2, id1]);
-    expect(page2.next_before).toBeNull();
+    // since / until against effective_date_ms
+    const windowRes = await stub.queryInboxCandidates({
+      since: Date.UTC(2024, 0, 1),
+      until: Date.UTC(2024, 11, 31),
+      limit: 10,
+    });
+    expect(windowRes.rows.map((r) => r.id)).toEqual([id4, id1]);
 
-    const newer = await stub.inboxList({ after: id2 });
-    expect(newer.items.map((i) => i.id)).toEqual([id4, id3]);
-    expect(newer.next_before).toBeNull();
+    // Cursor pagination on date_desc
+    const page1 = await stub.queryInboxCandidates({ sort: "date_desc", limit: 2 });
+    expect(page1.rows.map((r) => r.id)).toEqual([id2, id4]);
+    expect(page1.has_more).toBe(true);
+    const last1 = page1.rows[page1.rows.length - 1];
+    const page2 = await stub.queryInboxCandidates({
+      sort: "date_desc",
+      cursor: { key: last1.effective_date_ms, id: last1.id },
+      limit: 2,
+    });
+    expect(page2.rows.map((r) => r.id)).toEqual([id1, id3]);
+    expect(page2.has_more).toBe(false);
   });
 
   it("clamps limit against 0, negative, >100, and non-finite values (NaN/±Infinity)", async () => {
@@ -432,302 +459,99 @@ describe("GateDO inboxList", () => {
           state.storage.sql.exec(
             `INSERT INTO items (
               id, collection, tags_json, metadata_json, summary_json,
-              message_id_hmac, attachment_count, created_at
-            ) VALUES (?, 'inbox', '[]', ?, NULL, ?, 0, ?)`,
+              message_id_hmac, attachment_count, created_at, effective_date_ms
+            ) VALUES (?, 'inbox', '[]', ?, NULL, ?, 0, ?, ?)`,
             id,
             metadataJson,
             `hmac-clamp-${i}`,
+            ts,
             ts,
           );
         }
       });
     });
 
-    expect((await stub.inboxList({ limit: 0 })).items).toHaveLength(1);
-    expect((await stub.inboxList({ limit: -5 })).items).toHaveLength(1);
+    expect((await stub.queryInboxCandidates({ limit: 0 })).rows).toHaveLength(1);
+    expect((await stub.queryInboxCandidates({ limit: -5 })).rows).toHaveLength(1);
+    expect((await stub.queryInboxCandidates({ limit: Number.NaN })).rows).toHaveLength(
+      LIMITS.INBOX_LIST_DEFAULT_LIMIT,
+    );
+    expect(
+      (await stub.queryInboxCandidates({ limit: Number.POSITIVE_INFINITY })).rows,
+    ).toHaveLength(LIMITS.INBOX_LIST_DEFAULT_LIMIT);
+    expect(
+      (await stub.queryInboxCandidates({ limit: Number.NEGATIVE_INFINITY })).rows,
+    ).toHaveLength(LIMITS.INBOX_LIST_DEFAULT_LIMIT);
 
-    const nanRes = await stub.inboxList({ limit: Number.NaN });
-    expect(nanRes.items).toHaveLength(LIMITS.INBOX_LIST_DEFAULT_LIMIT);
-    expect(nanRes.next_before).not.toBeNull();
-
-    const posInfRes = await stub.inboxList({ limit: Number.POSITIVE_INFINITY });
-    expect(posInfRes.items).toHaveLength(LIMITS.INBOX_LIST_DEFAULT_LIMIT);
-    expect(posInfRes.next_before).not.toBeNull();
-
-    const negInfRes = await stub.inboxList({ limit: Number.NEGATIVE_INFINITY });
-    expect(negInfRes.items).toHaveLength(LIMITS.INBOX_LIST_DEFAULT_LIMIT);
-    expect(negInfRes.next_before).not.toBeNull();
-
-    const overRes = await stub.inboxList({ limit: 101 });
-    expect(overRes.items).toHaveLength(LIMITS.INBOX_LIST_MAX_LIMIT);
-    expect(overRes.next_before).toBe(overRes.items[99].id);
-
-    const tailRes = await stub.inboxList({
-      before: overRes.next_before!,
+    const overRes = await stub.queryInboxCandidates({ limit: 101 });
+    expect(overRes.rows).toHaveLength(LIMITS.INBOX_LIST_MAX_LIMIT);
+    expect(overRes.has_more).toBe(true);
+    const last = overRes.rows[overRes.rows.length - 1];
+    const tailRes = await stub.queryInboxCandidates({
+      cursor: { key: last.effective_date_ms, id: last.id },
       limit: 101,
     });
-    expect(tailRes.items.map((i) => i.id)).toEqual([ids[0]]);
-    expect(tailRes.next_before).toBeNull();
+    expect(tailRes.rows.map((r) => r.id)).toEqual([ids[0]]);
+    expect(tailRes.has_more).toBe(false);
   });
-});
 
-describe("GateDO inboxRead", () => {
-  it("excludes vault IDs, deduplicates preserving order, and applies HTML omission/auto-include rules", async () => {
-    const stub = freshStub("read-html");
-    const idLongText = generateUuidV7(1_700_000_001_000);
-    const idLongTextNoHtml = generateUuidV7(1_700_000_002_000);
-    const idShortText = generateUuidV7(1_700_000_003_000);
-    const idNullText = generateUuidV7(1_700_000_004_000);
-    const idVault = generateUuidV7(1_700_000_005_000);
+  it("remains strictly crypto-free: returns sealed bodies & handles null itemKeyRaw on deleteItem", async () => {
+    const stub = freshStub("crypto-free");
+    const inboxId = generateUuidV7(1_700_000_001_000);
+    const vaultId = generateUuidV7(1_700_000_002_000);
+    await stub.putItem(await makeInboxItem({ id: inboxId, tags: ["a"] }));
+    await stub.putItem(makeVaultItem({ id: vaultId, tags: ["b"] }));
 
-    const longText = "a".repeat(200);
-    const shortText = " ".repeat(250) + "a".repeat(199);
+    const sealedInbox = await stub.getSealedInboxBodyRows([inboxId, vaultId, "missing"]);
+    expect(sealedInbox.map((r) => r.id)).toEqual([inboxId]);
+    expect(sealedInbox[0].body_json).toContain('"alg":"A256GCM"');
 
-    await stub.putItem(
-      await makeInboxItem({
-        id: idLongText,
-        tags: ["news"],
-        content: { text: longText, html: "<p>Full HTML</p>" },
-      }),
-    );
-    await stub.putItem(
-      await makeInboxItem({
-        id: idLongTextNoHtml,
-        content: { text: longText, html: "   " },
-      }),
-    );
-    await stub.putItem(
-      await makeInboxItem({
-        id: idShortText,
-        content: { text: shortText, html: "<p>Stub fallback</p>" },
-      }),
-    );
-    await stub.putItem(
-      await makeInboxItem({
-        id: idNullText,
-        content: { text: null, html: "<p>HTML only</p>" },
-      }),
-    );
-    await stub.putItem(makeVaultItem({ id: idVault, tags: ["tax"] }));
+    const missing = await stub.findMissingInboxIds([inboxId, vaultId, "missing"]);
+    expect(missing).toEqual([vaultId, "missing"]);
 
-    const res = await stub.inboxRead({
+    const sealedVault = await stub.getSealedVaultItems([inboxId, vaultId]);
+    expect(sealedVault.map((r) => r.id)).toEqual([vaultId]);
+
+    // Null-safe deleteItem on a Markdown vault release (itemKeyB64Url = null)
+    await runInDurableObject(stub, async (_inst, state) => {
+      state.storage.sql.exec(
+        "INSERT INTO config (key, value) VALUES ('setup_completed', 'true')",
+      );
+    });
+    const req = await stub.createAccessRequest({
+      kind: "vault",
       agentId: "agent-alpha",
-      ids: [
-        idLongText,
-        idVault,
-        idLongTextNoHtml,
-        idLongText, // duplicate
-        idShortText,
-        idNullText,
-        "non-existent-id",
+      reason: "md release",
+      tags: ["b"],
+      includeRaw: false,
+    });
+    if (!req.ok) throw new Error("expected ok");
+    const committed = await stub.commitRelease({
+      requestId: req.requestId,
+      kind: "vault",
+      releaseMode: "markdown",
+      items: [
+        {
+          id: vaultId,
+          kind: "email",
+          date: new Date().toISOString(),
+          ingested_at: new Date().toISOString(),
+          tags: ["b"],
+          sender: "sender@example.com",
+          subject: "subj",
+          markdown: "anon md",
+          has_html: false,
+          attachments: [],
+          downloadable_specs: [],
+          itemKeyB64Url: null,
+        },
       ],
     });
-
-    expect(res.missing).toEqual([idVault, "non-existent-id"]);
-    expect(res.truncated).toEqual([]);
-    expect(res.items.map((i) => i.id)).toEqual([
-      idLongText,
-      idLongTextNoHtml,
-      idShortText,
-      idNullText,
-    ]);
-
-    expect(res.items[0].content.html).toBeNull();
-    expect(res.items[0].has_html).toBe(true);
-
-    expect(res.items[1].content.html).toBeNull();
-    expect(res.items[1].has_html).toBe(false);
-
-    expect(res.items[2].content.html).toBe("<p>Stub fallback</p>");
-    expect(res.items[2].has_html).toBe(false);
-
-    expect(res.items[3].content.html).toBe("<p>HTML only</p>");
-    expect(res.items[3].has_html).toBe(false);
-
-    // include_html: true overrides omission
-    const withHtml = await stub.inboxRead({
-      agentId: "agent-alpha",
-      ids: [idLongText],
-      include_html: true,
-    });
-    expect(withHtml.items[0].content.html).toBe("<p>Full HTML</p>");
-    expect(withHtml.items[0].has_html).toBe(false);
-  });
-
-  it("splits inline_candidates vs downloadable_attachments and mints single-use tokens", async () => {
-    const stub = freshStub("read-att");
-    const id = generateUuidV7(1_700_000_001_000);
-    const inlineAtt: AttachmentDescriptor = {
-      index: 0,
-      filename: "invite.ics",
-      content_type: "application/octet-stream",
-      size: 1024,
-      blob_key: `inbox/${id}/0`,
-      iv: "AAAAAAAAAAAAAAAA",
-    };
-    const binaryAtt: AttachmentDescriptor = {
-      index: 1,
-      filename: "invoice.pdf",
-      content_type: "application/pdf",
-      size: 50_000,
-      blob_key: `inbox/${id}/1`,
-      iv: "BBBBBBBBBBBBBBBB",
-    };
-    const largeTextAtt: AttachmentDescriptor = {
-      index: 2,
-      filename: "log.txt",
-      content_type: "text/plain",
-      size: LIMITS.INLINE_ATTACHMENT_BYTES + 1,
-      blob_key: `inbox/${id}/2`,
-      iv: "CCCCCCCCCCCCCCCC",
-    };
-
-    await stub.putItem(
-      await makeInboxItem({
-        id,
-        attachments: [inlineAtt, binaryAtt, largeTextAtt],
-      }),
-    );
-
-    const res = await stub.inboxRead({ agentId: "agent-alpha", ids: [id] });
-    expect(res.items).toHaveLength(1);
-    const item = res.items[0];
-    expect(item.inline_candidates).toEqual([inlineAtt]);
-    expect(item.downloadable_attachments).toHaveLength(2);
-
-    const pdfDl = item.downloadable_attachments[0];
-    expect(pdfDl.index).toBe(1);
-    expect(pdfDl.filename).toBe("invoice.pdf");
-    expect(pdfDl.content_type).toBe("application/pdf");
-    expect(pdfDl.size).toBe(50_000);
-    expect(pdfDl.expires_in_seconds).toBe(180);
-    expect(pdfDl.single_use).toBe(true);
-    expect(pdfDl.download_url).toMatch(/^http:\/\/127\.0\.0\.1:3000\/d\/[A-Za-z0-9_-]{43}$/);
-
-    // Clean up both minted tokens by claiming them
-    const pdfToken = pdfDl.download_url.split("/d/")[1];
-    const claimedPdf = await stub.claimDownloadToken(pdfToken);
-    expect(claimedPdf).toEqual({
-      status: "ok",
-      meta: {
-        agentId: "agent-alpha",
-        collection: "inbox",
-        blobKey: binaryAtt.blob_key,
-        itemKey: null,
-        iv: binaryAtt.iv,
-        itemId: id,
-        attIndex: 1,
-        filename: "invoice.pdf",
-        contentType: "application/pdf",
-        size: 50_000,
-      },
-    });
-
-    const logToken = item.downloadable_attachments[1].download_url.split("/d/")[1];
-    const claimedLog = await stub.claimDownloadToken(logToken);
-    expect(claimedLog.status).toBe("ok");
-  });
-
-  it("enforces 2 MB cumulative text cap and does not mint tokens for truncated items", async () => {
-    const stub = freshStub("read-cap");
-    const id1 = generateUuidV7(1_700_000_001_000);
-    const id2 = generateUuidV7(1_700_000_002_000);
-    const bigText = "x".repeat(1_200_000);
-
-    await stub.putItem(
-      await makeInboxItem({
-        id: id1,
-        content: { text: bigText },
-      }),
-    );
-    await stub.putItem(
-      await makeInboxItem({
-        id: id2,
-        content: { text: bigText },
-        attachments: [
-          {
-            index: 0,
-            filename: "never-minted.pdf",
-            content_type: "application/pdf",
-            size: 1000,
-            blob_key: `inbox/${id2}/0`,
-            iv: "DDDDDDDDDDDDDDDD",
-          },
-        ],
-      }),
-    );
-
-    const res = await stub.inboxRead({ agentId: "agent-alpha", ids: [id1, id2] });
-    expect(res.items.map((i) => i.id)).toEqual([id1]);
-    expect(res.truncated).toEqual([id2]);
-    expect(res.missing).toEqual([]);
-
-    // Confirm no download tokens were minted for the truncated item
-    await runInDurableObject(stub, async (instance) => {
-      const tokens = (instance as unknown as { downloadTokens: Map<string, unknown> })
-        .downloadTokens;
-      expect(tokens.size).toBe(0);
-    });
-  });
-
-  it("enforces LIMITS.INBOX_READ_MAX_IDS (20 passes, 21 throws RangeError)", async () => {
-    const stub = freshStub("read-max-ids");
-    const twenty = Array.from({ length: LIMITS.INBOX_READ_MAX_IDS }, (_, i) => `missing-${i}`);
-    const twentyRes = await stub.inboxRead({ agentId: "agent-alpha", ids: twenty });
-    expect(twentyRes.missing).toHaveLength(LIMITS.INBOX_READ_MAX_IDS);
-
-    const twentyOne = [...twenty, "missing-extra"];
-    await runInDurableObject(stub, async (instance) => {
-      await expect(
-        instance.inboxRead({ agentId: "agent-alpha", ids: twentyOne }),
-      ).rejects.toThrow(RangeError);
-    });
-  });
-
-  it("returns disabled and mints zero tokens if Kill Switch flips mid-inboxRead", async () => {
-    const stub = freshStub("read-kill-toctou");
-    const id = generateUuidV7(1_700_000_001_000);
-    await stub.putItem(
-      await makeInboxItem({
-        id,
-        attachments: [
-          {
-            index: 0,
-            filename: "secret.pdf",
-            content_type: "application/pdf",
-            size: 1000,
-            blob_key: `inbox/${id}/0`,
-            iv: "HHHHHHHHHHHHHHHH",
-          },
-        ],
-      }),
-    );
-
-    // Trigger Kill Switch deterministically after pre-check, during async await
-    await runInDurableObject(stub, async (instance) => {
-      const target = instance as unknown as {
-        getInboxKey: () => Promise<CryptoKey>;
-        downloadTokens: Map<string, unknown>;
-      };
-      const origGetInboxKey = target.getInboxKey.bind(instance);
-      target.getInboxKey = async () => {
-        const key = await origGetInboxKey();
-        await instance.setAgentsEnabled(false);
-        return key;
-      };
-
-      const res = await instance.inboxRead({ agentId: "agent-alpha", ids: [id] });
-      expect(res).toEqual({
-        disabled: true,
-        items: [],
-        missing: [],
-        truncated: [],
-      });
-      expect(target.downloadTokens.size).toBe(0);
-
-      await instance.setAgentsEnabled(true);
-      expect(target.downloadTokens.size).toBe(0);
-    });
+    expect(committed.ok).toBe(true);
+    expect(await stub.deleteItem(vaultId)).toBe(true);
+    expect(
+      await stub.claimAccessResult({ requestId: req.requestId, agentId: "agent-alpha" }),
+    ).toEqual({ status: "not_found" });
   });
 });
 
@@ -832,14 +656,13 @@ describe("GateDO download tokens & Kill Switch", () => {
     });
   });
 
-  it("resolves getConfig() before inserting token or scheduling keepalive in mintDownloadToken", async () => {
+  it("resolves getPublicBaseUrl() before inserting token or scheduling keepalive in mintDownloadToken", async () => {
     const stub = freshStub("tokens-config-first");
     await stub.isAgentsEnabled();
 
     await runInDurableObject(stub, async (instance, state) => {
       const target = instance as unknown as {
-        cachedConfig: unknown;
-        getConfig: () => { publicBaseUrl: string };
+        getPublicBaseUrl: () => string;
         downloadTokens: Map<string, unknown>;
       };
       const origWaitUntil = state.waitUntil.bind(state);
@@ -848,8 +671,7 @@ describe("GateDO download tokens & Kill Switch", () => {
         waitUntilCalls++;
         return origWaitUntil(p);
       };
-      target.cachedConfig = null;
-      target.getConfig = () => {
+      target.getPublicBaseUrl = () => {
         throw new Error("Simulated config failure");
       };
 
@@ -873,7 +695,7 @@ describe("GateDO download tokens & Kill Switch", () => {
     });
   });
 
-  it("refuses mintDownloadToken and inboxRead while agents_enabled is false", async () => {
+  it("refuses mintDownloadToken while agents_enabled is false", async () => {
     const stub = freshStub("kill-switch-mint");
     await stub.setAgentsEnabled(false);
 
@@ -892,17 +714,6 @@ describe("GateDO download tokens & Kill Switch", () => {
           size: 100,
         }),
       ).rejects.toThrow("Agents are disabled");
-    });
-
-    const readRes = await stub.inboxRead({
-      agentId: "agent-alpha",
-      ids: ["some-id"],
-    });
-    expect(readRes).toEqual({
-      disabled: true,
-      items: [],
-      missing: [],
-      truncated: [],
     });
 
     await runInDurableObject(stub, async (instance) => {

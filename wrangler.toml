@@ -22,6 +22,9 @@ new_sqlite_classes = ["GateDO"]
 binding = "BLOBS"
 bucket_name = "agent-gate-blobs-dev"
 
+[ai]
+binding = "AI"
+
 [vars]
 PUBLIC_BASE_URL = "http://127.0.0.1:3000"
 DO_LOCATION_HINT = "weur"

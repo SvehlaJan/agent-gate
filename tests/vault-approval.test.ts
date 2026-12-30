@@ -49,14 +49,14 @@ async function resetGateDo(): Promise<void> {
     state.storage.sql.exec("DELETE FROM access_requests");
     state.storage.sql.exec("DELETE FROM config");
     const priv = instance as unknown as {
-      releases: Map<string, { cancelKeepalive: () => void; items: Array<{ itemKeyRaw: Uint8Array }> }>;
+      releases: Map<string, { cancelKeepalive: () => void; items: Array<{ itemKeyRaw: Uint8Array | null }> }>;
       downloadTokens: Map<string, { cancelKeepalive: () => void; itemKey: Uint8Array | null }>;
       waiters: Map<string, Set<() => void>>;
       requestCreations: Map<string, number[]>;
       authFailures: Map<string, unknown>;
     };
     for (const [, r] of priv.releases) {
-      for (const it of r.items) it.itemKeyRaw.fill(0);
+      for (const it of r.items) it.itemKeyRaw?.fill(0);
       r.cancelKeepalive();
     }
     priv.releases.clear();
@@ -347,7 +347,7 @@ describe("Vault approval state machine, Telegram, long-poll & releases", () => {
     expect(ok.isError).toBe(false);
     expect(ok.payload.status).toBe("pending");
     expect(typeof ok.payload.request_id).toBe("string");
-    expect(String(ok.payload.next_action)).toContain("vault_result");
+    expect(String(ok.payload.next_action)).toContain("access_result");
 
     expect(sentTelegramBodies).toHaveLength(1);
     const tg = sentTelegramBodies[0].body;
@@ -355,6 +355,7 @@ describe("Vault approval state machine, Telegram, long-poll & releases", () => {
     expect(tg.link_preview_options).toEqual({ is_disabled: true });
     expect(String(tg.text)).toContain("agent-alpha");
     expect(String(tg.text)).toContain("[tags: tax, invoice]");
+    expect(String(tg.text)).not.toContain("[RAW]");
     expect(String(tg.text)).toContain(`/approve/${ok.payload.request_id}`);
     expect(String(tg.text)).not.toContain(secretReason);
   });
@@ -364,49 +365,50 @@ describe("Vault approval state machine, Telegram, long-poll & releases", () => {
     const stub = getGateStub();
     const t0 = 1_800_000_000_000;
 
-    // 3 pending for agent-alpha -> 4th blocked
     for (let i = 0; i < LIMITS.MAX_PENDING_PER_AGENT; i++) {
       const r = await stub.createAccessRequest({
+        kind: "vault",
         agentId: "agent-alpha",
         reason: `r${i}`,
         tags: [],
-        includeHtml: false,
+        includeRaw: false,
         nowMs: t0,
       });
       expect(r.ok).toBe(true);
     }
     const alpha4 = await stub.createAccessRequest({
+      kind: "vault",
       agentId: "agent-alpha",
       reason: "r4",
       tags: [],
-      includeHtml: false,
+      includeRaw: false,
       nowMs: t0,
     });
     expect(alpha4.ok).toBe(false);
     if (!alpha4.ok) expect(alpha4.errorCode).toBe("too_many_pending_agent");
 
-    // 3 pending for agent-beta -> global = 6 -> agent-gamma blocked
     for (let i = 0; i < LIMITS.MAX_PENDING_PER_AGENT; i++) {
       const r = await stub.createAccessRequest({
+        kind: "vault",
         agentId: "agent-beta",
         reason: `b${i}`,
         tags: [],
-        includeHtml: false,
+        includeRaw: false,
         nowMs: t0,
       });
       expect(r.ok).toBe(true);
     }
     const gamma = await stub.createAccessRequest({
+      kind: "vault",
       agentId: "agent-gamma",
       reason: "g1",
       tags: [],
-      includeHtml: false,
+      includeRaw: false,
       nowMs: t0,
     });
     expect(gamma.ok).toBe(false);
     if (!gamma.ok) expect(gamma.errorCode).toBe("too_many_pending_global");
 
-    // 20/hour creation cap (simulate 20 recent requests for agent-delta with no pending rows)
     await runInDurableObject(stub, async (inst) => {
       const map = (inst as unknown as { requestCreations: Map<string, number[]> })
         .requestCreations;
@@ -415,22 +417,22 @@ describe("Vault approval state machine, Telegram, long-poll & releases", () => {
         Array.from({ length: LIMITS.MAX_REQUESTS_PER_AGENT_HOUR }, () => t0 - 1000),
       );
     });
-    // Free 1 global slot by expiring one pending row.
     await runInDurableObject(stub, async (_inst, state) => {
       state.storage.sql.exec("DELETE FROM access_requests WHERE agent_id = 'agent-beta'");
     });
     const delta = await stub.createAccessRequest({
+      kind: "vault",
       agentId: "agent-delta",
       reason: "d1",
       tags: [],
-      includeHtml: false,
+      includeRaw: false,
       nowMs: t0,
     });
     expect(delta.ok).toBe(false);
     if (!delta.ok) expect(delta.errorCode).toBe("rate_limited_agent");
   });
 
-  it("validates approve payloads, allows off-tag override, paginates context, and rejects inbox IDs", async () => {
+  it("validates commitRelease guards, supports off-tag approve context, and rejects duplicate decisions", async () => {
     const { publicKeyJwk } = await setupVault();
     const inboxId = await seedInboxItem();
     const taxItem = await seedVaultItem(publicKeyJwk, {
@@ -443,153 +445,137 @@ describe("Vault approval state machine, Telegram, long-poll & releases", () => {
     });
     const stub = getGateStub();
 
-    // getVaultItemBody rejects inbox IDs.
     expect(await stub.getVaultItemBody(inboxId)).toBeNull();
     expect(await stub.getVaultItemBody(taxItem.id)).not.toBeNull();
 
     const created = await stub.createAccessRequest({
+      kind: "vault",
       agentId: "agent-alpha",
       reason: "need tax doc",
       tags: ["tax"],
-      includeHtml: false,
+      includeRaw: false,
     });
     if (!created.ok) throw new Error("expected ok");
 
-    // Default filter shows only tax; all=true shows both.
     const ctxFiltered = await stub.getApproveContext({ requestId: created.requestId });
     expect(ctxFiltered.status).toBe("ok");
-    if (ctxFiltered.status === "ok") {
+    if (ctxFiltered.status === "ok" && ctxFiltered.kind === "vault") {
       expect(ctxFiltered.items.map((i) => i.id)).toEqual([taxItem.id]);
+      expect(ctxFiltered.raw).toBe(false);
     }
     const ctxAll = await stub.getApproveContext({
       requestId: created.requestId,
       all: true,
     });
     expect(ctxAll.status).toBe("ok");
-    if (ctxAll.status === "ok") {
+    if (ctxAll.status === "ok" && ctxAll.kind === "vault") {
       expect(ctxAll.items).toHaveLength(2);
     }
 
-    // Rejects empty, duplicates, > 50, inbox ID, wrong key.
-    expect(
-      (await stub.submitDecision({ requestId: created.requestId, decision: "approve", items: [] }))
-        .ok,
-    ).toBe(false);
+    // Rejects empty items & raw release when includeRaw=false
     expect(
       (
-        await stub.submitDecision({
+        await stub.commitRelease({
           requestId: created.requestId,
-          decision: "approve",
-          items: [
-            { id: taxItem.id, itemKey: taxItem.itemKeyB64Url },
-            { id: taxItem.id, itemKey: taxItem.itemKeyB64Url },
-          ],
+          kind: "vault",
+          releaseMode: "markdown",
+          items: [],
         })
       ).ok,
     ).toBe(false);
-    const fiftyOne = Array.from({ length: LIMITS.MAX_RELEASE_ITEMS + 1 }, (_, i) => ({
-      id: `id-${i}`,
-      itemKey: taxItem.itemKeyB64Url,
-    }));
-    expect(
-      (
-        await stub.submitDecision({
-          requestId: created.requestId,
-          decision: "approve",
-          items: fiftyOne,
-        })
-      ).ok,
-    ).toBe(false);
-    expect(
-      (
-        await stub.submitDecision({
-          requestId: created.requestId,
-          decision: "approve",
-          items: [{ id: inboxId, itemKey: taxItem.itemKeyB64Url }],
-        })
-      ).ok,
-    ).toBe(false);
-    expect(
-      (
-        await stub.submitDecision({
-          requestId: created.requestId,
-          decision: "approve",
-          items: [{ id: taxItem.id, itemKey: medicalItem.itemKeyB64Url }],
-        })
-      ).ok,
-    ).toBe(false);
-
-    // Off-tag vault override succeeds!
-    const approveOffTag = await stub.submitDecision({
+    const rawBlocked = await stub.commitRelease({
       requestId: created.requestId,
-      decision: "approve",
-      items: [{ id: medicalItem.id, itemKey: medicalItem.itemKeyB64Url }],
+      kind: "vault",
+      releaseMode: "raw",
+      items: [
+        {
+          id: taxItem.id,
+          kind: "email",
+          date: new Date().toISOString(),
+          ingested_at: new Date().toISOString(),
+          tags: ["tax"],
+          sender: "a@b.example",
+          subject: "Tax",
+          markdown: "body",
+          has_html: false,
+          attachments: [],
+          downloadable_specs: [],
+          itemKeyB64Url: taxItem.itemKeyB64Url,
+        },
+      ],
+    });
+    expect(rawBlocked.ok).toBe(false);
+    if (!rawBlocked.ok) expect(rawBlocked.errorCode).toBe("raw_not_requested");
+
+    // Off-tag markdown release succeeds with null itemKeyB64Url
+    const approveOffTag = await stub.commitRelease({
+      requestId: created.requestId,
+      kind: "vault",
+      releaseMode: "markdown",
+      items: [
+        {
+          id: medicalItem.id,
+          kind: "email",
+          date: new Date().toISOString(),
+          ingested_at: new Date().toISOString(),
+          tags: ["medical"],
+          sender: "clinic@example.org",
+          subject: "Lab Result",
+          markdown: "redacted",
+          has_html: false,
+          attachments: [],
+          downloadable_specs: [],
+          itemKeyB64Url: null,
+        },
+      ],
     });
     expect(approveOffTag).toEqual({ ok: true, decision: "approved", itemCount: 1 });
 
     // Already-resolved request returns 410.
-    const dupDecision = await stub.submitDecision({
-      requestId: created.requestId,
-      decision: "deny",
-    });
+    const dupDecision = await stub.denyAccessRequest(created.requestId);
     expect(dupDecision.ok).toBe(false);
     if (!dupDecision.ok) expect(dupDecision.status).toBe(410);
   });
 
-  it("handles > 2 MB release rejection, deny waking waiters, and cross-agent not_found", async () => {
-    const { publicKeyJwk } = await setupVault();
-    const bigItem = await seedVaultItem(publicKeyJwk, {
-      tags: ["big"],
-      subject: "Huge text",
-      text: "x".repeat(LIMITS.MAX_RELEASE_TEXT_BYTES + 100),
-    });
+  it("handles deny waking waiters and cross-agent not_found on access_result", async () => {
+    await setupVault();
     const stub = getGateStub();
 
     const r1 = await stub.createAccessRequest({
+      kind: "vault",
       agentId: "agent-alpha",
-      reason: "big",
+      reason: "deny test",
       tags: ["big"],
-      includeHtml: false,
+      includeRaw: false,
     });
     if (!r1.ok) throw new Error("expected ok");
-    const bigReject = await stub.submitDecision({
-      requestId: r1.requestId,
-      decision: "approve",
-      items: [{ id: bigItem.id, itemKey: bigItem.itemKeyB64Url }],
-    });
-    expect(bigReject.ok).toBe(false);
-    if (!bigReject.ok) expect(bigReject.errorCode).toBe("release_too_large");
 
-    // Cross-agent gets not_found.
     const cross = await callMcpTool(
-      "vault_result",
+      "access_result",
       { request_id: r1.requestId, wait_seconds: 0 },
       { token: BETA_TOKEN },
     );
     expect(cross.payload).toEqual({ status: "not_found" });
 
-    // Deny wakes active long-poll immediately.
-    const waitPromise = callMcpTool("vault_result", {
+    const waitPromise = callMcpTool("access_result", {
       request_id: r1.requestId,
       wait_seconds: 20,
     });
     await new Promise((r) => setTimeout(r, 40));
-    await stub.submitDecision({ requestId: r1.requestId, decision: "deny" });
+    await stub.denyAccessRequest(r1.requestId);
     const waitRes = await waitPromise;
     expect(waitRes.payload).toEqual({ status: "denied" });
   });
 
-  it("does not trigger firstReadAt on aborted long-poll, enforces 30s redelivery grace, and serves single-use vault PDF", async () => {
+  it("does not trigger firstReadAt on aborted long-poll, enforces 30s grace, and serves single-use raw vault PDF", async () => {
     const { publicKeyJwk } = await setupVault();
     const pdfBytes = encoder.encode("%PDF-1.7\nVault Invoice #99\n%%EOF");
-    const icsBytes = encoder.encode("BEGIN:VCALENDAR\nVERSION:2.0\nEND:VCALENDAR");
     const item = await seedVaultItem(publicKeyJwk, {
       tags: ["tax"],
       subject: "Invoice 99",
       text: "A".repeat(250),
       html: "<p>Full HTML invoice 99</p>",
       attachments: [
-        { filename: "event.ics", contentType: "text/calendar", data: icsBytes },
         { filename: "invoice.pdf", contentType: "application/pdf", data: pdfBytes },
       ],
     });
@@ -597,15 +583,15 @@ describe("Vault approval state machine, Telegram, long-poll & releases", () => {
 
     const created = await callMcpTool(
       "vault_request",
-      { reason: "need invoice", tags: ["tax"], wait_seconds: 0 },
+      { reason: "need invoice", tags: ["tax"], raw: true, wait_seconds: 0 },
       { fetchFn: mockTgFetch },
     );
     const requestId = created.payload.request_id as string;
+    expect(sentTelegramBodies[0].body.text).toContain("[RAW]");
 
-    // Start a long-poll and abort before approval.
     const abortCtrl = new AbortController();
     const abortedWait = callMcpTool(
-      "vault_result",
+      "access_result",
       { request_id: requestId, wait_seconds: 20 },
       { signal: abortCtrl.signal },
     );
@@ -614,11 +600,51 @@ describe("Vault approval state machine, Telegram, long-poll & releases", () => {
     const abortedRes = await abortedWait;
     expect(abortedRes.status).toBe(499);
 
-    // Approve now; verify firstReadAt is still null!
-    const approved = await stub.submitDecision({
+    // Fetch sealed vault body to get blob_key/iv for commitRelease
+    const sealed = await stub.getSealedVaultItems([item.id]);
+    const bodyEnv = JSON.parse(sealed[0].body_json) as { v: 1; alg: "RSA-OAEP-256+A256GCM"; body: { iv: string; ct: string } };
+    const { openVaultBody } = await import("../src/crypto");
+    const aes = await importAesKey(fromBase64Url(item.itemKeyB64Url), ["decrypt"]);
+    const content = JSON.parse(await openVaultBody(aes, item.id, bodyEnv)) as ItemContent;
+    const att0 = content.attachments[0];
+
+    const approved = await stub.commitRelease({
       requestId,
-      decision: "approve",
-      items: [{ id: item.id, itemKey: item.itemKeyB64Url }],
+      kind: "vault",
+      releaseMode: "raw",
+      items: [
+        {
+          id: item.id,
+          kind: "email",
+          date: new Date().toISOString(),
+          ingested_at: new Date().toISOString(),
+          tags: ["tax"],
+          sender: "Acme Billing <billing@acme.example>",
+          subject: "Invoice 99",
+          markdown: content.text,
+          has_html: true,
+          html: content.html,
+          attachments: [
+            {
+              index: att0.index,
+              filename: att0.filename,
+              content_type: att0.content_type,
+              size: att0.size,
+            },
+          ],
+          downloadable_specs: [
+            {
+              index: att0.index,
+              filename: att0.filename,
+              content_type: att0.content_type,
+              size: att0.size,
+              blob_key: att0.blob_key,
+              iv: att0.iv,
+            },
+          ],
+          itemKeyB64Url: item.itemKeyB64Url,
+        },
+      ],
     });
     expect(approved).toEqual({ ok: true, decision: "approved", itemCount: 1 });
 
@@ -628,22 +654,20 @@ describe("Vault approval state machine, Telegram, long-poll & releases", () => {
     });
     expect(firstReadCheck).toBeNull();
 
-    // First real claim: inline .ics, HTML omitted (has_html: true), single-use PDF URL.
-    const claim1 = await callMcpTool("vault_result", {
+    const claim1 = await callMcpTool("access_result", {
       request_id: requestId,
       wait_seconds: 0,
     });
     expect(claim1.payload.status).toBe("approved");
+    expect(claim1.payload.kind).toBe("vault");
+    expect(claim1.payload.release_mode).toBe("raw");
     const it1 = claim1.payload.items[0];
     expect(it1.has_html).toBe(true);
-    expect(it1.content.html).toBeNull();
-    expect(it1.inline_attachments).toHaveLength(1);
-    expect(it1.inline_attachments[0].text).toContain("BEGIN:VCALENDAR");
-    expect(it1.downloadable_attachments).toHaveLength(1);
-    const pdfUrl = it1.downloadable_attachments[0].download_url as string;
+    expect(it1.html).toBe("<p>Full HTML invoice 99</p>");
+    expect(it1.attachments).toHaveLength(1);
+    const pdfUrl = it1.attachments[0].download_url as string;
     const pdfToken = new URL(pdfUrl).pathname.slice(3);
 
-    // Fetch vault PDF once -> 200 + valid PDF + strict CSP + no-store; second fetch -> 404.
     const dl1 = await handleDownload(new Request(pdfUrl), pdfToken, typedEnv, "dl1");
     expect(dl1.status).toBe(200);
     expect(dl1.headers.get("Cache-Control")).toBe("no-store");
@@ -653,25 +677,21 @@ describe("Vault approval state machine, Telegram, long-poll & releases", () => {
     const dl2 = await handleDownload(new Request(pdfUrl), pdfToken, typedEnv, "dl2");
     expect(dl2.status).toBe(404);
 
-    // Retry within 30 s grace window honors include_html: true without extending grace or re-minting burned URL.
-    const claim2 = await callMcpTool("vault_result", {
+    // Grace retry returns exact same URL (not re-minted)
+    const claim2 = await callMcpTool("access_result", {
       request_id: requestId,
-      include_html: true,
       wait_seconds: 0,
     });
     expect(claim2.payload.status).toBe("approved");
-    const it2 = claim2.payload.items[0];
-    expect(it2.content.html).toBe("<p>Full HTML invoice 99</p>");
-    expect(it2.downloadable_attachments[0].download_url).toBe(pdfUrl);
+    expect(claim2.payload.items[0].attachments[0].download_url).toBe(pdfUrl);
 
-    // After 30 s grace window expires, release and SQLite row are wiped.
-    const afterGrace = await stub.claimVaultResult({
+    const afterGrace = await stub.claimAccessResult({
       requestId,
       agentId: "agent-alpha",
       nowMs: Date.now() + LIMITS.REDELIVERY_GRACE_MS + 1000,
     });
     expect(afterGrace).toEqual({ status: "expired" });
-    const afterGrace2 = await stub.claimVaultResult({
+    const afterGrace2 = await stub.claimAccessResult({
       requestId,
       agentId: "agent-alpha",
     });
@@ -686,42 +706,58 @@ describe("Vault approval state machine, Telegram, long-poll & releases", () => {
     });
     const stub = getGateStub();
 
-    // Simulate DO eviction: row says 'approved' but RAM releases map is empty.
     const evReq = await stub.createAccessRequest({
+      kind: "vault",
       agentId: "agent-alpha",
       reason: "evict",
       tags: [],
-      includeHtml: false,
+      includeRaw: false,
     });
     if (!evReq.ok) throw new Error("expected ok");
-    await stub.submitDecision({
+    await stub.commitRelease({
       requestId: evReq.requestId,
-      decision: "approve",
-      items: [{ id: item.id, itemKey: item.itemKeyB64Url }],
+      kind: "vault",
+      releaseMode: "markdown",
+      items: [
+        {
+          id: item.id,
+          kind: "email",
+          date: new Date().toISOString(),
+          ingested_at: new Date().toISOString(),
+          tags: ["tax"],
+          sender: "a@b.example",
+          subject: "Evict me",
+          markdown: "md",
+          has_html: false,
+          attachments: [],
+          downloadable_specs: [],
+          itemKeyB64Url: null,
+        },
+      ],
     });
     await runInDurableObject(stub, async (inst) => {
       const priv = inst as unknown as {
-        releases: Map<string, { cancelKeepalive: () => void; items: Array<{ itemKeyRaw: Uint8Array }> }>;
+        releases: Map<string, { cancelKeepalive: () => void; items: Array<{ itemKeyRaw: Uint8Array | null }> }>;
       };
       for (const [, r] of priv.releases) {
-        for (const it of r.items) it.itemKeyRaw.fill(0);
+        for (const it of r.items) it.itemKeyRaw?.fill(0);
         r.cancelKeepalive();
       }
       priv.releases.clear();
     });
     expect(
-      await stub.claimVaultResult({ requestId: evReq.requestId, agentId: "agent-alpha" }),
+      await stub.claimAccessResult({ requestId: evReq.requestId, agentId: "agent-alpha" }),
     ).toEqual({ status: "expired" });
 
-    // Kill Switch wakes active long-poll with 403.
     const ksReq = await stub.createAccessRequest({
+      kind: "vault",
       agentId: "agent-alpha",
       reason: "ks test",
       tags: [],
-      includeHtml: false,
+      includeRaw: false,
     });
     if (!ksReq.ok) throw new Error("expected ok");
-    const waiter = callMcpTool("vault_result", {
+    const waiter = callMcpTool("access_result", {
       request_id: ksReq.requestId,
       wait_seconds: 20,
     });
@@ -737,7 +773,7 @@ describe("Vault approval state machine, Telegram, long-poll & releases", () => {
       logged.push(String(msg));
     });
     const sentinel = "SUPER-SECRET-EXFIL-SENTINEL-12345";
-    const res = await callMcpTool("vault_result", {
+    const res = await callMcpTool("access_result", {
       request_id: `${sentinel} with spaces`,
       wait_seconds: 0,
     });
@@ -746,84 +782,16 @@ describe("Vault approval state machine, Telegram, long-poll & releases", () => {
     expect(logged.join("\n")).not.toContain(sentinel);
   });
 
-  it("does not re-mint overflow or fatal-UTF-8 vault attachment URLs across grace retries", async () => {
-    const { publicKeyJwk } = await setupVault();
-    // Five 120 KB text files (600 KB total > 512 KB inline budget) + one invalid UTF-8 .txt file.
-    const chunk = encoder.encode("A".repeat(120 * 1024));
-    const badUtf8 = new Uint8Array([0xff, 0xfe, 0x00, 0x80]);
-    const item = await seedVaultItem(publicKeyJwk, {
-      tags: ["tax"],
-      subject: "Many text attachments",
-      attachments: [
-        { filename: "a0.txt", contentType: "text/plain", data: chunk },
-        { filename: "a1.txt", contentType: "text/plain", data: chunk },
-        { filename: "a2.txt", contentType: "text/plain", data: chunk },
-        { filename: "a3.txt", contentType: "text/plain", data: chunk },
-        { filename: "a4.txt", contentType: "text/plain", data: chunk },
-        { filename: "bad-utf8.txt", contentType: "text/plain", data: badUtf8 },
-      ],
-    });
-    const stub = getGateStub();
-    const created = await stub.createAccessRequest({
-      agentId: "agent-alpha",
-      reason: "overflow test",
-      tags: ["tax"],
-      includeHtml: false,
-    });
-    if (!created.ok) throw new Error("expected ok");
-    await stub.submitDecision({
-      requestId: created.requestId,
-      decision: "approve",
-      items: [{ id: item.id, itemKey: item.itemKeyB64Url }],
-    });
-
-    const c1 = await callMcpTool("vault_result", {
-      request_id: created.requestId,
-      wait_seconds: 0,
-    });
-    expect(c1.payload.status).toBe("approved");
-    const it1 = c1.payload.items[0];
-    expect(it1.inline_attachments).toHaveLength(4);
-    expect(it1.downloadable_attachments).toHaveLength(2);
-    const urls1 = (
-      it1.downloadable_attachments as Array<{ filename: string; download_url: string }>
-    )
-      .sort((a, b) => a.filename.localeCompare(b.filename));
-
-    // Burn both URLs on first download.
-    for (const u of urls1) {
-      const tok = new URL(u.download_url).pathname.slice(3);
-      const dl = await handleDownload(new Request(u.download_url), tok, typedEnv, "burn1");
-      expect(dl.status).toBe(200);
-    }
-
-    // Retry within 30 s grace: exact same URLs returned, and both remain burned (404).
-    const c2 = await callMcpTool("vault_result", {
-      request_id: created.requestId,
-      wait_seconds: 0,
-    });
-    expect(c2.payload.status).toBe("approved");
-    const it2 = c2.payload.items[0];
-    const urls2 = (
-      it2.downloadable_attachments as Array<{ filename: string; download_url: string }>
-    )
-      .sort((a, b) => a.filename.localeCompare(b.filename));
-    expect(urls2).toEqual(urls1);
-    for (const u of urls2) {
-      const tok = new URL(u.download_url).pathname.slice(3);
-      const dl = await handleDownload(new Request(u.download_url), tok, typedEnv, "burn2");
-      expect(dl.status).toBe(404);
-    }
-  });
-
-  it("passes AbortSignal timeout and trims token/chatId in sendApprovalPing", async () => {
-    let seenUrl = "";
-    let seenChatId = "";
-    let seenSignal: AbortSignal | null | undefined;
+  it("passes AbortSignal timeout and formats [RAW] and inbox_raw pings in sendApprovalPing", async () => {
+    const seen: Array<{ url: string; text: string; chatId: string; hasSignal: boolean }> = [];
     const fetchSpy = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      seenUrl = String(input);
-      seenSignal = init?.signal;
-      seenChatId = String((JSON.parse(String(init?.body ?? "{}")) as { chat_id?: string }).chat_id);
+      const b = JSON.parse(String(init?.body ?? "{}")) as { chat_id?: string; text?: string };
+      seen.push({
+        url: String(input),
+        text: String(b.text),
+        chatId: String(b.chat_id),
+        hasSignal: Boolean(init?.signal),
+      });
       return new Response(JSON.stringify({ ok: true, result: { message_id: 2 } }), { status: 200 });
     }) as unknown as typeof fetch;
 
@@ -843,26 +811,37 @@ describe("Vault approval state machine, Telegram, long-poll & releases", () => {
       telegramChatId: "  987654  ",
     };
 
-    const res = await sendApprovalPing(
-      fakeConfig,
-      { traceId: "tr1", agentId: "agent-alpha", tags: ["tax"], requestId: "req123456789012345678" },
-      fetchSpy,
-    );
-    expect(res).toEqual({ ok: true });
-    expect(seenUrl).toBe("https://api.telegram.org/bot123:abc/sendMessage");
-    expect(seenChatId).toBe("987654");
-    expect(seenSignal).toBeDefined();
-    expect(seenSignal).not.toBeNull();
+    expect(
+      await sendApprovalPing(
+        fakeConfig,
+        { traceId: "tr1", agentId: "agent-alpha", tags: ["tax"], requestId: "req123456789012345678", kind: "vault", raw: true },
+        fetchSpy,
+      ),
+    ).toEqual({ ok: true });
+    expect(seen[0].url).toBe("https://api.telegram.org/bot123:abc/sendMessage");
+    expect(seen[0].chatId).toBe("987654");
+    expect(seen[0].hasSignal).toBe(true);
+    expect(seen[0].text).toContain("[RAW]");
+
+    expect(
+      await sendApprovalPing(
+        fakeConfig,
+        { traceId: "tr2", agentId: "agent-alpha", tags: [], requestId: "req223456789012345678", kind: "inbox_raw", itemCount: 2 },
+        fetchSpy,
+      ),
+    ).toEqual({ ok: true });
+    expect(seen[1].text).toContain("🔓 agent-alpha requests raw inbox access (2 items)");
   });
 
   it("propagates non-abort GateDO failures in handleMcp instead of returning 499", async () => {
     await setupVault();
     const stub = getGateStub();
     const created = await stub.createAccessRequest({
+      kind: "vault",
       agentId: "agent-alpha",
       reason: "5xx test",
       tags: [],
-      includeHtml: false,
+      includeRaw: false,
     });
     if (!created.ok) throw new Error("expected ok");
 
@@ -891,7 +870,7 @@ describe("Vault approval state machine, Telegram, long-poll & releases", () => {
         id: 1,
         method: "tools/call",
         params: {
-          name: "vault_result",
+          name: "access_result",
           arguments: { request_id: created.requestId, wait_seconds: 5 },
         },
       }),
@@ -901,25 +880,37 @@ describe("Vault approval state machine, Telegram, long-poll & releases", () => {
     );
   });
 
-  it("zeroes earlier item keys when a later item fails validation in submitDecision", async () => {
-    const { publicKeyJwk } = await setupVault();
-    const item1 = await seedVaultItem(publicKeyJwk, { tags: ["tax"], subject: "Good" });
-    const item2 = await seedVaultItem(publicKeyJwk, { tags: ["tax"], subject: "Bad" });
+  it("rejects invalid itemKey length in commitRelease and leaves no RAM release", async () => {
+    await setupVault();
     const stub = getGateStub();
     const created = await stub.createAccessRequest({
+      kind: "vault",
       agentId: "agent-alpha",
-      reason: "partial fail",
+      reason: "bad key len",
       tags: ["tax"],
-      includeHtml: false,
+      includeRaw: true,
     });
     if (!created.ok) throw new Error("expected ok");
 
-    const res = await stub.submitDecision({
+    const res = await stub.commitRelease({
       requestId: created.requestId,
-      decision: "approve",
+      kind: "vault",
+      releaseMode: "raw",
       items: [
-        { id: item1.id, itemKey: item1.itemKeyB64Url },
-        { id: item2.id, itemKey: item1.itemKeyB64Url }, // wrong key for item2
+        {
+          id: "some-id",
+          kind: "email",
+          date: new Date().toISOString(),
+          ingested_at: new Date().toISOString(),
+          tags: ["tax"],
+          sender: "a@b.example",
+          subject: "Bad",
+          markdown: "md",
+          has_html: false,
+          attachments: [],
+          downloadable_specs: [],
+          itemKeyB64Url: toBase64Url(new Uint8Array(16)),
+        },
       ],
     });
     expect(res.ok).toBe(false);

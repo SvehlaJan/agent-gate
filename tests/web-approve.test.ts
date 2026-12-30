@@ -39,6 +39,7 @@ function makeCtx(): ExecutionContext {
 function makeEnv(): Env {
   return {
     ...typedEnv,
+    AI: undefined,
     PUBLIC_BASE_URL: PUBLIC_ORIGIN,
     SETUP_TOKEN: VALID_SETUP_TOKEN,
     NOTIFY_ON_ERRORS: "false",
@@ -113,14 +114,14 @@ async function resetGateDo(): Promise<void> {
     state.storage.sql.exec("DELETE FROM access_requests");
     state.storage.sql.exec("DELETE FROM config");
     const priv = instance as unknown as {
-      releases: Map<string, { cancelKeepalive: () => void; items: Array<{ itemKeyRaw: Uint8Array }> }>;
+      releases: Map<string, { cancelKeepalive: () => void; items: Array<{ itemKeyRaw: Uint8Array | null }> }>;
       downloadTokens: Map<string, { cancelKeepalive: () => void; itemKey: Uint8Array | null }>;
       waiters: Map<string, Set<() => void>>;
       requestCreations: Map<string, number[]>;
       authFailures: Map<string, unknown>;
     };
     for (const [, r] of priv.releases) {
-      for (const it of r.items) it.itemKeyRaw.fill(0);
+      for (const it of r.items) it.itemKeyRaw?.fill(0);
       r.cancelKeepalive();
     }
     priv.releases.clear();
@@ -158,9 +159,22 @@ describe("Web /approve UI, API guards, and full Phase 2 E2E flow", () => {
     const html = await shellRes.text();
     expect(html).not.toMatch(/<style[\s>]/i);
     expect(html).not.toContain("does-not-exist");
+    expect(html).toContain("/assets/anonymizer.js");
+    expect(html).toContain('<textarea id="extra-terms-input"');
     expect(html).toContain('value="gate" readonly');
     expect(html).toContain('autocomplete="current-password"');
     expect(html).toContain('id="hidden-selected-badge"');
+
+    // Verify /assets/approve.js guards vault state init against showAllToggle resets
+    const approveJsRes = await worker.fetch(
+      new Request(`${PUBLIC_ORIGIN}/assets/approve.js`),
+      testEnv,
+      makeCtx(),
+    );
+    expect(approveJsRes.status).toBe(200);
+    const approveJs = await approveJsRes.text();
+    expect(approveJs).toContain("if (!vaultStateInitialized)");
+    expect(approveJs).toContain("vaultStateInitialized = false");
 
     // Unauthenticated API calls -> 401
     expect(
@@ -301,7 +315,7 @@ describe("Web /approve UI, API guards, and full Phase 2 E2E flow", () => {
     expect(inboxBodyRes.status).toBe(404);
   });
 
-  it("runs complete Phase 2 E2E: setup -> vault PDF email -> vault_request -> unlock -> preview -> approve -> vault_result -> single-use /d/:token", async () => {
+  it("runs complete Phase 2/5C E2E: setup -> vault PDF email -> vault_request(raw:true) -> unlock -> preview -> approve -> access_result -> single-use /d/:token", async () => {
     const testEnv = makeEnv();
 
     // 1. Setup via POST /api/setup
@@ -400,6 +414,7 @@ describe("Web /approve UI, API guards, and full Phase 2 E2E flow", () => {
             arguments: {
               reason: "Prepare annual tax return",
               tags: ["tax"],
+              raw: true,
               wait_seconds: 0,
             },
           },
@@ -415,6 +430,7 @@ describe("Web /approve UI, API guards, and full Phase 2 E2E flow", () => {
         .content[0].text,
     ) as { status: string; request_id: string };
     expect(reqPayload.status).toBe("pending");
+    expect(telegramPingText).toContain("[RAW]");
     expect(telegramPingText).toContain(`/approve/${reqPayload.request_id}`);
     expect(telegramPingText).not.toContain("Prepare annual tax return");
 
@@ -517,6 +533,7 @@ describe("Web /approve UI, API guards, and full Phase 2 E2E flow", () => {
         },
         body: JSON.stringify({
           decision: "approve",
+          releaseMode: "raw",
           items: [{ id: item.id, itemKey: toBase64Url(itemKeyRaw) }],
         }),
       }),
@@ -525,7 +542,7 @@ describe("Web /approve UI, API guards, and full Phase 2 E2E flow", () => {
     );
     expect(approvePostRes.status).toBe(200);
 
-    // 8. Agent calls vault_result and downloads PDF once via /d/:token
+    // 8. Agent calls access_result and downloads PDF once via /d/:token
     const resultRes = await handleMcp(
       new Request(`${PUBLIC_ORIGIN}/mcp`, {
         method: "POST",
@@ -538,7 +555,7 @@ describe("Web /approve UI, API guards, and full Phase 2 E2E flow", () => {
           id: 2,
           method: "tools/call",
           params: {
-            name: "vault_result",
+            name: "access_result",
             arguments: { request_id: reqPayload.request_id, wait_seconds: 0 },
           },
         }),
@@ -552,15 +569,19 @@ describe("Web /approve UI, API guards, and full Phase 2 E2E flow", () => {
         .content[0].text,
     ) as {
       status: string;
+      kind: string;
+      release_mode: string;
       items: Array<{
-        content: { text: string };
-        downloadable_attachments: Array<{ download_url: string; single_use: boolean }>;
+        markdown: string;
+        attachments: Array<{ download_url: string; single_use: boolean }>;
       }>;
     };
     expect(resultPayload.status).toBe("approved");
-    expect(resultPayload.items[0].content.text).toContain("Please find your invoice attached.");
-    const downloadUrl = resultPayload.items[0].downloadable_attachments[0].download_url;
-    expect(resultPayload.items[0].downloadable_attachments[0].single_use).toBe(true);
+    expect(resultPayload.kind).toBe("vault");
+    expect(resultPayload.release_mode).toBe("raw");
+    expect(resultPayload.items[0].markdown).toContain("Please find your invoice attached.");
+    const downloadUrl = resultPayload.items[0].attachments[0].download_url;
+    expect(resultPayload.items[0].attachments[0].single_use).toBe(true);
 
     // First GET -> 200 valid PDF with sandbox CSP & no-store
     const dl1 = await worker.fetch(new Request(downloadUrl), testEnv, makeCtx());

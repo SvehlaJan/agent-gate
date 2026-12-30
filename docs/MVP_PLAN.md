@@ -9,6 +9,7 @@ Build the thinnest end-to-end path first, deploy it, use it, and harden where re
 | **Phase 2** | Zero-knowledge `vault` (`/setup`, `/approve/:id`, Telegram, long-poll) | Phone unlock → pick PDF invoice → agent downloads once; 4-min keepalive check | ✅ Done (2026-12-24) |
 | **Phase 3** | Operations (`/items`, Kill Switch, throttled error alerts) | Delete-order verified; Kill Switch wakes waits & revokes live URLs | ✅ Done (2026-12-24) |
 | **Phase 4** | Triage, `forwarded_date`, bulk APIs & Option A Raycast Split Inspector UI | Forwarded dates overlaid, `bulk-delete` safe, Split Inspector + keyboard triage verified | ✅ Implemented (2026-12-25) |
+| **Phase 5** | Shared PII anonymizer, Markdown pipeline, document uploads, crypto-free `GateDO`, 6-tool MCP v2 & 2-kind `/approve` | Synced Worker↔browser anonymizer, born-digital `toMarkdown`, 6-tool MCP v2, ADR-0007 Markdown vault & `inbox_raw` verified | ✅ Implemented (2026-12-30) |
 
 ---
 
@@ -107,24 +108,40 @@ Confirmed on live Cloudflare Email Routing: Cloudflare's `Authentication-Results
 
 ---
 
+## Phase 5: Anonymizer, Markdown Pipeline, Document Uploads & MCP v2 ✅ (implemented 2026-12-30)
+
+Design record: [designs/anonymizer-markdown-mcp-v2.md](./designs/anonymizer-markdown-mcp-v2.md).
+
+**Deliverables**
+- **5A — Shared Anonymizer & Privacy UI:** pure zero-import `src/anonymizer.ts` (CZ/SK/PL diacritics incl. `ł`, multi-word stems, `+subaddress` emails, bounded phones, CZ/SK/PL bank twins, IIN+Luhn cards, slashed RČ, strict PESEL, JWT/API keys, smart URL scrubbing, priority-first overlap resolution) synced to `src/assets/anonymizer-js.ts` via `scripts/sync-anonymizer-asset.mjs`; `GET`/`PUT /api/anonymizer-profile` sealed under `INBOX_KEY`; `/items` unconfigured banner, Privacy modal (`P`), and live `<mark>` test scratchpad.
+- **5B — Markdown Pipeline & Document Upload:** `src/ingest/markdown.ts` (`htmlToMarkdown`, leaf GFM tables, tracking-param stripping, `hasRichHtmlStructure` excluding `<a href>`, `createWorkersAiToMarkdown` with `images: { convert: false }`, `no_text_layer` scanned PDF detection, `image_raw_only` skip, shared `12 s` deadline across unwrapped `.eml` batches, dedup-first, JSON-serialized byte-budget truncation within `4 MB`); `POST /api/import/document` (clean URL, `X-Gate-Meta` header, `10 MB` cap, `201`/`200`/`409`); idempotent SQLite migrations (`items.effective_date_ms`, `access_requests.{kind, include_raw, request_params_json}`); unified `/items` Import modal & Inspector Markdown preview.
+- **5C — Crypto-Free `GateDO`, 6-Tool MCP v2 & 2-Kind `/approve`:** `src/release.ts` moves all `INBOX_KEY`/`itemKey` decryption and `anonymize()` out of `GateDO`; 6 flat tools (`tags_list` with inbox date span, `inbox_search` with anti-oracle anonymized `query` + 25-row batched `body_query`/`match_snippet` + opaque cursor, `inbox_read` with unified `attachments[]` + `max_chars`/`offset`/`attachment_index` paging + hints, `inbox_raw_request`, `vault_request` with `since`/`until`/`raw` + `[RAW]` ping, `access_result`); 2-kind `/approve/:id` (`vault` ADR-0007 `itemKey` verification + immediate zeroing on Markdown mode, `raw` downgrade toggle, live `<mark>` preview, `extraTerms`, per-item opt-out; `inbox_raw` skipping RSA unwrap with per-part checkboxes & deleted-item notices).
+- **5D — Docs:** updated [ARCHITECTURE.md](./ARCHITECTURE.md), [DEPLOY.md](./DEPLOY.md), [MVP_PLAN.md](./MVP_PLAN.md), [README.md](../README.md), [CONTEXT.md](../CONTEXT.md), and [AGENTS.md](../AGENTS.md).
+
+**Verification**
+- Automated: `node scripts/sync-anonymizer-asset.mjs --check`, `npm run typecheck`, `npm run test:node` (3/3: PBKDF2 600k + anonymizer parity), `npm test` (19/19 files, 248/248 tests).
+- **Real-deploy check:** add `[ai] binding = "AI"` to Operator-Machine `private/wrangler.prod.toml`, deploy, wipe test items & re-upload, save your PII profile on `/items` → **Privacy**, and verify forwarded CZ/SK/PL receipts, born-digital & scanned PDFs (`no_text_layer`), `inbox_raw_request`, and `vault_request` (both Markdown and `raw: true`) with real MCP agents.
+
+---
+
 ## Backlog (post-MVP)
 
 Intentionally deferred to keep MVP small, auditable, and shippable — grouped by domain and ordered roughly by value within each group:
 
 ### Core Security & Storage Extensions
-1. **Browser-encrypted document uploads** — encrypt PDFs/scans in the browser and stream ciphertext through the Worker straight to R2 (`env.BLOBS.put`, keeping CSP `connect-src 'self'`). Achieves true end-to-end zero-knowledge even at ingest for medical, finance, and tax files. *(Deferred: email forwarding validates the full vault & approval UX first.)*
+1. **Browser-encrypted document uploads** — encrypt PDFs/scans in the browser and stream ciphertext through the Worker straight to R2 (`env.BLOBS.put`, keeping CSP `connect-src 'self'`). Achieves true end-to-end zero-knowledge even at ingest for medical, finance, and tax files. *(Worker-mediated uploads shipped in Phase 5B; browser-side pre-encryption remains post-MVP.)*
 2. **Configurable S3 / Backblaze B2 `BlobStore` adapter** — hand-rolled Web Crypto SigV4 adapter behind `src/blobs.ts` if storage ever outgrows R2's 10 GB free tier or multi-cloud separation is desired. *(Deferred: R2 covers < 5 GB at \$0 with zero signing code or secrets.)*
 3. **Restrict sensitive tags** (e.g. `medical`) to named agents or a local/private LLM.
 4. **Passphrase rotation** (re-wrap private key, replace `auth_key_hash`) and **passkeys + PRF** unlock (or native mobile wrapper).
 5. **Cryptographic DKIM or ARC-seal verification** in the Worker ([ADR-0003](./adr/0003-sender-verification-by-header-position.md)).
 
 ### Workflow & UX
-6. **Browser-side PDF preview/download** on `/approve/:id` (Worker proxies raw ciphertext from `BlobStore`; browser decrypts locally with `itemKey` into a `blob:` URL). *(Deferred: filename, MIME type, size, and email text preview suffice for MVP.)*
+6. **Browser-side PDF preview/download** on `/approve/:id` (Worker proxies raw ciphertext from `BlobStore`; browser decrypts locally with `itemKey` into a `blob:` URL). *(Deferred: filename, MIME type, size, and Markdown text preview suffice for MVP.)*
 7. **Human-executed outbound actions** — agent proposes a reply, calendar event, or reminder; owner gets one-tap `mailto:` / `.ics` links (later possibly Cloudflare Email Sending, always per-message approved and never pre-approvable, [ADR-0010](./adr/0010-approval-is-disclosure.md)).
 8. **Base64 `attachment_read` MCP tool** (`EmbeddedResource` blob, capped for small files) for non-shell MCP clients such as Claude Desktop.
-9. **Tag editing** and **inbox retention** (auto-delete inbox items and blobs after N days).
+9. **Inbox retention** (auto-delete inbox items and blobs after N days). *(Tag editing & bulk triage shipped in Phase 4.)*
 10. **Live approve session** (an unlocked tab receives follow-up requests without new links) and **optional feedback note** on approve/deny (RAM-only, returned to the agent).
-11. **Mail polish:** HTML→text fallback, recursive `.eml` unwrapping, forward-prefix stripping.
+11. **Mail polish:** deeper recursive `.eml` unwrapping (1-level unwrapping & HTML→Markdown shipped in Phases 4–5).
 
 ### Platform, Protocol & Operations
 12. **Catch-all typo/attack reporting:** route unknown recipients through a lightweight logger or throttled summary so mistyped addresses (`valut@`) don't vanish silently.

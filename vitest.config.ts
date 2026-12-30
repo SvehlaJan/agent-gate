@@ -5,6 +5,7 @@ export default defineConfig({
   plugins: [
     cloudflareTest({
       wrangler: { configPath: "./wrangler.toml" },
+      remoteBindings: false,
       miniflare: {
         bindings: {
           ALLOWED_SENDERS: "owner@example.com",

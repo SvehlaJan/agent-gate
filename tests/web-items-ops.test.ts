@@ -508,10 +508,11 @@ describe("Phase 3: /items page, delete-blobs-first, Kill Switch, and throttled 5
     });
 
     const created = await getGateStub().createAccessRequest({
+      kind: "vault",
       agentId: "agent-alpha",
       reason: "ks check",
       tags: [],
-      includeHtml: false,
+      includeRaw: false,
     });
     if (!created.ok) throw new Error("expected ok");
 
@@ -527,7 +528,7 @@ describe("Phase 3: /items page, delete-blobs-first, Kill Switch, and throttled 5
           id: 1,
           method: "tools/call",
           params: {
-            name: "vault_result",
+            name: "access_result",
             arguments: { request_id: created.requestId, wait_seconds: 20 },
           },
         }),
@@ -688,16 +689,33 @@ describe("Phase 3: /items page, delete-blobs-first, Kill Switch, and throttled 5
 
     const vaItem = await seedVaultItem(publicKeyJwk, blobs, ["tax"], "Purge Me");
     const created = await stub.createAccessRequest({
+      kind: "vault",
       agentId: "agent-alpha",
       reason: "read before delete",
       tags: ["tax"],
-      includeHtml: false,
+      includeRaw: true,
     });
     if (!created.ok) throw new Error("expected ok");
-    const approved = await stub.submitDecision({
+    const approved = await stub.commitRelease({
       requestId: created.requestId,
-      decision: "approve",
-      items: [{ id: vaItem.id, itemKey: vaItem.itemKeyB64Url }],
+      kind: "vault",
+      releaseMode: "raw",
+      items: [
+        {
+          id: vaItem.id,
+          kind: "email",
+          date: new Date().toISOString(),
+          ingested_at: new Date().toISOString(),
+          tags: ["tax"],
+          sender: "owner@example.com",
+          subject: "Purge Me",
+          markdown: "Purge body",
+          has_html: false,
+          attachments: [],
+          downloadable_specs: [],
+          itemKeyB64Url: vaItem.itemKeyB64Url,
+        },
+      ],
     });
     expect(approved).toEqual({ ok: true, decision: "approved", itemCount: 1 });
 
@@ -730,7 +748,7 @@ describe("Phase 3: /items page, delete-blobs-first, Kill Switch, and throttled 5
     // Live download token and active release must both be gone immediately.
     expect(await stub.claimDownloadToken(liveToken.token)).toEqual({ status: "not_found" });
     expect(
-      await stub.claimVaultResult({ requestId: created.requestId, agentId: "agent-alpha" }),
+      await stub.claimAccessResult({ requestId: created.requestId, agentId: "agent-alpha" }),
     ).toEqual({ status: "not_found" });
   });
 });

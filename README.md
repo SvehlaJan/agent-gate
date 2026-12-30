@@ -2,7 +2,7 @@
 
 **A curated mail drop and human-approved, zero-knowledge vault for AI agents on Cloudflare Workers.**
 
-Forward an email to `inbox@` and your agents can read and act on it over MCP (job alerts, newsletters, bookings, calendar invites). Forward it to `vault@` and it is encrypted to a key only your browser can unlock; an agent receives it only after you explicitly pick it on an approval page. Tags ride along in the address: `vault+tax+invoice@your.domain`.
+Forward an email to `inbox@` — or upload a document from `/items` — and your agents can search and read clean, PII-anonymized Markdown over MCP (job alerts, newsletters, bookings, receipts, calendar invites). Forward sensitive mail or documents to `vault@` and they are encrypted to a key only your browser can unlock; an agent receives them only after you explicitly pick them on an approval page. Tags ride along in the address: `vault+tax+invoice@your.domain`.
 
 ```text
  you ──forward──► inbox@ / vault@[+tags] ──► Cloudflare Worker + SQLite DO + R2 (ciphertext)
@@ -24,26 +24,27 @@ AI agents become far more useful when they have access to your real-world contex
 
 | Collection | Typical contents | Agent access | Encryption at rest |
 |---|---|---|---|
-| **`inbox`** | Newsletters, job alerts, bookings, receipts, `.ics` invites | List, filter, and read freely over MCP | Server-held symmetric key (`INBOX_KEY`, AES-256-GCM) |
-| **`vault`** | Invoices, private mail; later uploaded medical, finance, and tax documents | **Only items you pick, per request** (agents see tag names & counts only) | Browser-held RSA-OAEP keypair wrapping per-item AES-256-GCM keys |
+| **`inbox`** | Newsletters, job alerts, bookings, receipts, `.ics` invites, uploaded documents | Search & read anonymized Markdown freely over MCP; un-anonymized text, raw HTML, and original files require `inbox_raw_request` approval | Server-held symmetric key (`INBOX_KEY`, AES-256-GCM) |
+| **`vault`** | Invoices, private mail, uploaded medical, finance, and tax documents | **Only items you pick, per request** (defaults to anonymized Markdown; optional `raw: true` for files/HTML; agents see tag names & counts only) | Browser-held RSA-OAEP keypair wrapping per-item AES-256-GCM keys |
 
 ---
 
 ## How It Works (End-to-End)
 
-1. **Ingest:** You forward a PDF invoice from your mailbox to `vault+tax+invoice@your.domain`. The stateless Worker streams only the first 64 KB of headers, verifies Cloudflare's authentication headers *by position* plus `To` matching (blocking third-party DKIM replay) and `Message-ID` deduplication, parses MIME with `postal-mime`, generates a random per-item AES-256-GCM key, seals the summary, body, and attachment blob (stored in Cloudflare R2 behind a swappable `BlobStore` interface), and wraps the item key to your vault public key.
-2. **Discovery without metadata leaks:** An agent calls `tags_list` over Streamable HTTP MCP and sees `{ vault: { total: 12, tags: { tax: 4, invoice: 7 } } }` — never subjects, senders, or filenames.
-3. **Request:** The agent calls `vault_request({ reason: "Extract totals for Q4 taxes", tags: ["tax"] })`. `GateDO` persists a 15-minute pending request and sends a minimal Telegram ping containing only the agent ID, tags, and approve URL — never the agent-written `reason` or any email metadata.
-4. **Unlock & pick:** You open the link on your phone, autofill your passphrase from a password manager (`PBKDF2-SHA256` 600k → `HKDF` → `authKey` + `wrapKey`), unwrap the private key locally in browser memory, decrypt item summaries, preview text if needed, and check the exact items to release.
-5. **Tamper-proof release:** Your browser submits `{ id, itemKey }` — **keys, not plaintext** — so nobody with a stolen session token can forge content. `GateDO` verifies the AES-GCM tag, holds the decrypted text and 32-byte item key in RAM only (≤ 5 min, shrunk to a 30 s redelivery grace window after first read), and wakes the agent's long-poll.
-6. **Attachment delivery:** Small text attachments (`.ics`, `.txt`, `.csv`) arrive inline; binary attachments (`.pdf`, images, `.eml`) arrive as strictly single-use, 3-minute capability URLs (`GET /d/:token`, `CSP: default-src 'none'; sandbox`) that burn atomically on first `GET` so agents can `curl` files without exposing their bearer token.
+1. **Ingest:** Forward a PDF invoice to `vault+tax+invoice@your.domain` (or upload `.eml` / standalone documents via `/items`). The stateless Worker streams only the first 64 KB of headers, verifies Cloudflare's authentication headers *by position* plus `To` matching (blocking third-party DKIM replay) and `Message-ID` deduplication, parses MIME with `postal-mime`, converts HTML and born-digital attachments (`.pdf`, Office, `.xml`, `.html`) to Markdown (`env.AI.toMarkdown()` with image conversion disabled; images are skipped as `image_raw_only`), seals the summary, body, and attachment blob in Cloudflare R2 (behind `BlobStore`), and wraps the per-item key to your vault public key.
+2. **Discovery without metadata leaks:** An agent calls `tags_list` over Streamable HTTP MCP and sees `{ inbox: { total, oldest_date, newest_date, tags }, vault: { total, tags } }` — never vault dates, subjects, senders, or filenames.
+3. **Markdown-first inbox search & read:** Agents call `inbox_search` (metadata `query`, bounded anonymized `body_query` with `match_snippet`, original-date sorting, opaque cursor) and `inbox_read` (unified `attachments[]`, character-budgeted `offset` / `attachment_index` paging). Owner PII is automatically redacted using your encrypted profile (`ALLOWED_SENDERS` auto-seeded) plus strict CZ/SK/PL and secret detectors. Un-anonymized text, raw HTML, scanned PDFs (`no_text_layer`), images (`image_raw_only`), or original attachments require human approval via `inbox_raw_request`.
+4. **Vault request:** The agent calls `vault_request({ reason, tags, since?, until?, raw? })`. `GateDO` persists a 15-minute pending request and sends a minimal Telegram ping containing only the agent ID, optional `[RAW]` flag, tags (or item count for `inbox_raw`), and approve URL — never the agent-written `reason` or any email metadata.
+5. **Unlock & pick:** Open the link on your phone, autofill your passphrase (`PBKDF2-SHA256` 600k → `HKDF` → `authKey` + `wrapKey`), review highlighted `<mark>` redactions (and optionally downgrade `raw: true` back to anonymized Markdown, add extra redaction terms, or pick individual parts on `inbox_raw` requests without unwrapping the RSA key).
+6. **Tamper-proof release (crypto-free `GateDO`):** For vault approvals, your browser submits `{ id, itemKey, anonymize? }` — **keys, not plaintext**. The stateless Worker verifies the AES-GCM tag; in Markdown mode it anonymizes, strips HTML, and **immediately zeroes `itemKey`** before committing to `GateDO` RAM (≤ 5 min, 30 s hard grace after first read). Agents poll both request kinds with `access_result`. Raw releases (`vault_request({ raw: true })` or `inbox_raw_request`) mint strictly single-use, 3-minute capability URLs (`GET /d/:token`, `CSP: default-src 'none'; sandbox`) that burn atomically on first `GET`.
 
 ---
 
 ## Key Engineering Choices
 
-- **Minimal, boring stack:** One Cloudflare Worker, one SQLite Durable Object (`GateDO`), Cloudflare R2 behind a thin `BlobStore` interface (`src/blobs.ts`), vanilla HTML/CSS/JS UI served directly from the Worker under strict CSP (no cookies, no Web Storage, no `innerHTML`), and **one runtime npm dependency** (`postal-mime`).
-- **Fail-closed ingest:** Every failure rejects via `message.setReject`; nothing is silently truncated. Oversize limits (`15 MB` raw, `10 MB` attachment, `2 MB` body) are checked fail-fast after sender auth (still before buffering the body) and trigger throttled Telegram alerts with sizes so ceilings can be tuned from real evidence.
+- **Minimal, boring stack:** One Cloudflare Worker, one **crypto-free** SQLite Durable Object (`GateDO` — holds zero `INBOX_KEY` state), Cloudflare R2 (`BLOBS`), Workers AI `env.AI.toMarkdown()` (born-digital docs only, `images: { convert: false }`), vanilla HTML/CSS/JS UI served directly from the Worker under strict CSP (no cookies, no Web Storage, no `innerHTML`), and **one runtime npm dependency** (`postal-mime`).
+- **Shared zero-dep PII anonymizer:** One pure TypeScript engine (`src/anonymizer.ts`) synced to the browser preview asset (`src/assets/anonymizer-js.ts`) with automated parity tests — CZ/SK/PL diacritics (incl. `ł`), multi-word stems, `+subaddress` emails, bank twins, IIN+Luhn cards, slashed RČ, strict PESEL, secrets, and smart URL scrubbing.
+- **Fail-closed ingest:** Every failure rejects via `message.setReject`; nothing is silently truncated. Oversize limits (`15 MB` raw email, `10 MB` attachment / document upload, `2 MB` raw content / `4 MB` sealed content with Markdown) are enforced fail-fast and trigger throttled Telegram alerts with sizes.
 - **Strict observability hygiene:** Allowlist-only JSON logging (`src/log.ts`) with `[observability.logs] invocation_logs = false` so bodies, subjects, addresses, filenames, tokens, and raw IPs never enter logs.
 - **Deploy boundary:** Code and tests run on a semi-trusted Agent Host with zero Cloudflare credentials; deploys run only from a separate Operator Machine after diff, lockfile, and `node_modules` review using ephemeral password-manager-injected API tokens ([ADR-0012](docs/adr/0012-deploy-boundary-and-supply-chain.md)).
 
@@ -71,15 +72,15 @@ Before writing production code, the riskiest assumptions were tested live agains
 
 ## Status & Roadmap
 
-**Current status:** Architecture complete, live ingest spike passed ([evidence](spikes/email-auth/README.md)), MVP implementation starting ([build plan](docs/MVP_PLAN.md)).
+**Current status:** Phases 0–5 implemented (248 Vitest tests + 3 Node crypto/parity tests passing); see [build plan](docs/MVP_PLAN.md) and [architecture](docs/ARCHITECTURE.md).
 
-- **MVP (Phases 1–3):** Authenticated `inbox` & `vault` email ingest, R2 sealed attachments (`BlobStore`), Streamable HTTP MCP server (`tags_list`, `inbox_list`, `inbox_read`, `vault_request`, `vault_result`), single-use `/d/:token` downloads, zero-knowledge `/setup`, `/approve/:id`, and `/items` web UI, Kill Switch, minimal Telegram pings + throttled error alerts.
+- **Implemented (Phases 1–5):** Authenticated `inbox` & `vault` email ingest (incl. 1-level `.eml` unwrapping), standalone document uploads (`POST /api/import/document`), born-digital `env.AI.toMarkdown()` & linear `htmlToMarkdown`, shared CZ/SK/PL PII anonymizer (`GET/PUT /api/anonymizer-profile` + Privacy modal), R2 sealed attachments (`BlobStore`), crypto-free `GateDO`, 6-tool Streamable HTTP MCP v2 (`tags_list`, `inbox_search`, `inbox_read`, `inbox_raw_request`, `vault_request`, `access_result`), single-use `/d/:token` raw downloads, zero-knowledge `/setup`, 2-kind `/approve/:id`, Raycast Split Inspector `/items` (triage, bulk ops, unified Import), Kill Switch, and minimal Telegram pings + throttled error alerts.
 - **Planned post-MVP features** (full prioritized list in [MVP_PLAN.md](docs/MVP_PLAN.md#backlog-post-mvp)):
-  - **Browser-encrypted document uploads** straight through the Worker to R2 (keeping `connect-src 'self'` CSP; true zero-knowledge even at ingest for medical, finance, and tax PDFs) + **browser-side PDF preview** on `/approve/:id`.
+  - **Browser-encrypted document uploads** straight through the Worker to R2 (true zero-knowledge even at ingest) + **browser-side PDF preview** on `/approve/:id`.
   - **Configurable S3 / Backblaze B2 `BlobStore` adapter** for multi-cloud separation or storage past R2's 10 GB free tier.
   - **Human-executed outbound actions** (one-tap `mailto:` replies and `.ics` calendar links proposed by agents, never auto-sent).
   - **Non-shell MCP attachment support** (capped `attachment_read` base64 tool for clients like Claude Desktop) and **MCP Tasks / SSE progress** once client support matures.
-  - **Operational & auth upgrades:** catch-all typo/attack reporting, tag editing, inbox retention policies, sensitive-tag model restrictions (e.g. `medical` → local/private model), alternative notifiers (Web Push, ntfy), passphrase rotation, and Passkey/PRF unlock.
+  - **Operational & auth upgrades:** catch-all typo/attack reporting, inbox retention policies, sensitive-tag model restrictions (e.g. `medical` → local/private model), alternative notifiers (Web Push, ntfy), passphrase rotation, and Passkey/PRF unlock.
 
 ---
 

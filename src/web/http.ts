@@ -172,10 +172,20 @@ export async function readJsonBodyLimited(
 export async function readRawBodyLimited(
   request: Request,
   maxBytes: number,
+  opts?: {
+    oversizeCode?: string;
+    oversizeMessage?: string;
+    emptyMessage?: string;
+  },
 ): Promise<
   | { ok: true; bytes: Uint8Array }
   | { ok: false; status: 413 | 400; errorCode: string; message: string }
 > {
+  const oversizeCode = opts?.oversizeCode ?? "oversize_raw_email";
+  const oversizeMessage =
+    opts?.oversizeMessage ?? "Email exceeds maximum allowed raw size";
+  const emptyMessage = opts?.emptyMessage ?? "Empty .eml body";
+
   const rawCl = request.headers.get("Content-Length");
   if (rawCl !== null && /^\d+$/.test(rawCl.trim())) {
     const cl = Number(rawCl.trim());
@@ -183,8 +193,8 @@ export async function readRawBodyLimited(
       return {
         ok: false,
         status: 413,
-        errorCode: "oversize_raw_email",
-        message: "Email exceeds maximum allowed raw size",
+        errorCode: oversizeCode,
+        message: oversizeMessage,
       };
     }
   }
@@ -211,8 +221,8 @@ export async function readRawBodyLimited(
         return {
           ok: false,
           status: 413,
-          errorCode: "oversize_raw_email",
-          message: "Email exceeds maximum allowed raw size",
+          errorCode: oversizeCode,
+          message: oversizeMessage,
         };
       }
       chunks.push(value);
@@ -234,7 +244,7 @@ export async function readRawBodyLimited(
       ok: false,
       status: 400,
       errorCode: "empty_body",
-      message: "Empty .eml body",
+      message: emptyMessage,
     };
   }
 

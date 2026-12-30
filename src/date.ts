@@ -46,3 +46,22 @@ export function parseStrictIso8601(
   if (!Number.isFinite(ts)) return null;
   return isDateOnly && endOfDayIfDateOnly ? ts + MS_PER_DAY - 1 : ts;
 }
+
+/**
+ * Effective original date in epoch ms for inbox sorting/indexing:
+ * `forwarded_date ?? date ?? created_at`.
+ */
+export function computeEffectiveDateMs(
+  metadata: { forwarded_date?: string | null; date?: string } | null | undefined,
+  createdAt: number,
+): number {
+  if (metadata?.forwarded_date) {
+    const fwd = Date.parse(metadata.forwarded_date);
+    if (Number.isFinite(fwd)) return fwd;
+  }
+  if (metadata?.date) {
+    const d = Date.parse(metadata.date);
+    if (Number.isFinite(d)) return d;
+  }
+  return createdAt;
+}

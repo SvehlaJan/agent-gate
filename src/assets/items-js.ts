@@ -2,6 +2,7 @@ export const ITEMS_JS = `(function () {
   "use strict";
 
   var cryptoApi = window.AgentGateCrypto;
+  var anonApi = window.AgentGateAnonymizer;
 
   var unlockSection = document.getElementById("unlock-section");
   var unlockForm = document.getElementById("unlock-form");
@@ -15,10 +16,13 @@ export const ITEMS_JS = `(function () {
   var yearSelect = document.getElementById("year-select");
   var sortToggleBtn = document.getElementById("sort-toggle-btn");
   var refreshBtn = document.getElementById("refresh-btn");
+  var privacyBtn = document.getElementById("privacy-btn");
   var importBtn = document.getElementById("import-btn");
   var loadAllBtn = document.getElementById("load-all-btn");
   var lockBtn = document.getElementById("lock-btn");
   var tagChips = document.getElementById("tag-chips");
+  var piiUnconfiguredBanner = document.getElementById("pii-unconfigured-banner");
+  var piiBannerBtn = document.getElementById("pii-banner-btn");
   var loadProgress = document.getElementById("load-progress");
   var loadProgressLabel = document.getElementById("load-progress-label");
   var loadProgressFill = document.getElementById("load-progress-fill");
@@ -46,6 +50,7 @@ export const ITEMS_JS = `(function () {
   var editModalSubtitle = document.getElementById("edit-modal-subtitle");
   var editStatus = document.getElementById("edit-status");
   var editTagsInput = document.getElementById("edit-tags-input");
+  var editDateLabel = document.getElementById("edit-date-label");
   var editDateInput = document.getElementById("edit-date-input");
   var editDateNote = document.getElementById("edit-date-note");
   var editCancelBtn = document.getElementById("edit-cancel-btn");
@@ -55,6 +60,10 @@ export const ITEMS_JS = `(function () {
   var importStatus = document.getElementById("import-status");
   var importColSeg = document.getElementById("import-col-seg");
   var importTagsInput = document.getElementById("import-tags-input");
+  var importTitleWrap = document.getElementById("import-title-wrap");
+  var importTitleInput = document.getElementById("import-title-input");
+  var importDateWrap = document.getElementById("import-date-wrap");
+  var importDateInput = document.getElementById("import-date-input");
   var importDropzone = document.getElementById("import-dropzone");
   var importFilesBtn = document.getElementById("import-files-btn");
   var importFolderBtn = document.getElementById("import-folder-btn");
@@ -71,6 +80,31 @@ export const ITEMS_JS = `(function () {
   var importFailuresEl = document.getElementById("import-failures");
   var importCloseBtn = document.getElementById("import-close-btn");
   var importStartBtn = document.getElementById("import-start-btn");
+
+  var privacyModalScrim = document.getElementById("privacy-modal-scrim");
+  var privacyStatus = document.getElementById("privacy-status");
+  var privacyStemWarn = document.getElementById("privacy-stem-warn");
+  var privacyNames = document.getElementById("privacy-names");
+  var privacyAutoEmails = document.getElementById("privacy-auto-emails");
+  var privacyEmails = document.getElementById("privacy-emails");
+  var privacyPhones = document.getElementById("privacy-phones");
+  var privacyAddresses = document.getElementById("privacy-addresses");
+  var privacyBanks = document.getElementById("privacy-banks");
+  var privacyAddCustomBtn = document.getElementById("privacy-add-custom-btn");
+  var privacyCustomRows = document.getElementById("privacy-custom-rows");
+  var privacyGlobalEmails = document.getElementById("privacy-global-emails");
+  var privacyGlobalPhones = document.getElementById("privacy-global-phones");
+  var privacyGlobalBanks = document.getElementById("privacy-global-banks");
+  var privacyTestInput = document.getElementById("privacy-test-input");
+  var privacyTestCount = document.getElementById("privacy-test-count");
+  var privacyTestOutput = document.getElementById("privacy-test-output");
+  var privacyCancelBtn = document.getElementById("privacy-cancel-btn");
+  var privacySaveBtn = document.getElementById("privacy-save-btn");
+
+  var anonymizerProfile = anonApi ? anonApi.createEmptyProfile() : null;
+  var anonymizerConfigured = true;
+  var autoSeededEmails = [];
+  var privacySaving = false;
 
   // Closure RAM only (no cookies, no Web Storage, never caches raw Item Keys).
   var sessionToken = null;
@@ -104,6 +138,12 @@ export const ITEMS_JS = `(function () {
   var mobileInspectorOpen = false;
 
   var maxImportRawBytes = 15728640;
+  var maxDocumentUploadBytes = 10485760;
+  var DOC_EXTS = [
+    ".pdf", ".docx", ".odt", ".xlsx", ".xlsm", ".xlsb", ".xls", ".ods",
+    ".numbers", ".csv", ".txt", ".md", ".ics", ".json", ".xml", ".html", ".htm",
+    ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg"
+  ];
   var TAG_RE = /^[a-z0-9-]{1,32}$/;
   var importCollection = "inbox";
   var importQueue = [];
@@ -254,6 +294,24 @@ export const ITEMS_JS = `(function () {
     inspectorContent.className = "rc-insp-empty";
     inspectorContent.textContent = "Select an item to inspect";
     editModalScrim.classList.add("hidden");
+    privacyModalScrim.classList.add("hidden");
+    anonymizerProfile = anonApi ? anonApi.createEmptyProfile() : null;
+    anonymizerConfigured = true;
+    autoSeededEmails = [];
+    privacySaving = false;
+    privacyTestInput.value = "";
+    privacyNames.value = "";
+    privacyEmails.value = "";
+    privacyPhones.value = "";
+    privacyAddresses.value = "";
+    privacyBanks.value = "";
+    privacyGlobalEmails.checked = false;
+    privacyGlobalPhones.checked = false;
+    privacyGlobalBanks.checked = false;
+    clearChildren(privacyTestOutput);
+    clearChildren(privacyCustomRows);
+    clearChildren(privacyAutoEmails);
+    piiUnconfiguredBanner.classList.add("hidden");
     loadProgress.classList.add("hidden");
     itemsSection.classList.remove("mobile-inspector-open");
     itemsSection.classList.add("hidden");
@@ -270,6 +328,7 @@ export const ITEMS_JS = `(function () {
     passInput.value = "";
     unlockBtn.disabled = false;
     editModalScrim.classList.add("hidden");
+    privacyModalScrim.classList.add("hidden");
     itemsSection.classList.add("hidden");
     setBanner(unlockStatus, message, "banner-warn");
     unlockSection.classList.remove("hidden");
@@ -281,7 +340,242 @@ export const ITEMS_JS = `(function () {
     return tagsSummary.inbox.total + tagsSummary.vault.total;
   }
 
-  function renderKillSwitch() {
+    function renderPiiBanner() {
+      if (anonymizerConfigured) piiUnconfiguredBanner.classList.add("hidden");
+      else piiUnconfiguredBanner.classList.remove("hidden");
+    }
+
+    function parseLines(text) {
+      return String(text || "")
+        .split(/\\r?\\n/)
+        .map(function (s) { return s.trim(); })
+        .filter(Boolean);
+    }
+
+    function addCustomRuleRow(label, pattern) {
+      var row = document.createElement("div");
+      row.className = "rc-custom-row";
+
+      var labelInput = document.createElement("input");
+      labelInput.type = "text";
+      labelInput.className = "rc-input-field rc-mono";
+      labelInput.placeholder = "LABEL (e.g. ICO)";
+      labelInput.value = label || "";
+
+      var patternInput = document.createElement("input");
+      patternInput.type = "text";
+      patternInput.className = "rc-input-field rc-mono";
+      patternInput.placeholder = "Exact or stem pattern";
+      patternInput.value = pattern || "";
+
+      var remBtn = document.createElement("button");
+      remBtn.type = "button";
+      remBtn.className = "rc-btn-xs danger";
+      remBtn.textContent = "Remove";
+      remBtn.addEventListener("click", function () {
+        if (row.parentNode) row.parentNode.removeChild(row);
+        updatePrivacyLivePreview();
+      });
+
+      labelInput.addEventListener("input", updatePrivacyLivePreview);
+      patternInput.addEventListener("input", updatePrivacyLivePreview);
+
+      row.appendChild(labelInput);
+      row.appendChild(patternInput);
+      row.appendChild(remBtn);
+      privacyCustomRows.appendChild(row);
+    }
+
+    function collectPrivacyDraft() {
+      var custom = [];
+      var rows = privacyCustomRows.querySelectorAll(".rc-custom-row");
+      for (var i = 0; i < rows.length; i++) {
+        var inputs = rows[i].querySelectorAll("input");
+        var label = (inputs[0] && inputs[0].value ? inputs[0].value : "").trim();
+        var pattern = (inputs[1] && inputs[1].value ? inputs[1].value : "").trim();
+        if (label || pattern) {
+          custom.push({ label: label.toUpperCase(), pattern: pattern });
+        }
+      }
+      return {
+        v: 1,
+        owner: {
+          names: parseLines(privacyNames.value),
+          emails: parseLines(privacyEmails.value),
+          phones: parseLines(privacyPhones.value),
+          addresses: parseLines(privacyAddresses.value),
+          bankAccounts: parseLines(privacyBanks.value),
+          custom: custom
+        },
+        globalRules: {
+          redactAllEmails: Boolean(privacyGlobalEmails.checked),
+          redactAllPhones: Boolean(privacyGlobalPhones.checked),
+          redactAllBankAccounts: Boolean(privacyGlobalBanks.checked)
+        }
+      };
+    }
+
+    function renderPrivacyAutoEmails() {
+      clearChildren(privacyAutoEmails);
+      autoSeededEmails.forEach(function (email) {
+        var chip = document.createElement("span");
+        chip.className = "rc-tag rc-mono";
+        chip.textContent = email + " (auto)";
+        privacyAutoEmails.appendChild(chip);
+      });
+    }
+
+    function renderMarkedText(container, originalText, spans) {
+      clearChildren(container);
+      if (!originalText) return;
+      var cursor = 0;
+      for (var i = 0; i < spans.length; i++) {
+        var sp = spans[i];
+        if (sp.start > cursor) {
+          container.appendChild(document.createTextNode(originalText.slice(cursor, sp.start)));
+        }
+        var mark = document.createElement("mark");
+        mark.className = "rc-pii-mark";
+        mark.title = originalText.slice(sp.start, sp.end);
+        mark.textContent = sp.placeholder;
+        container.appendChild(mark);
+        cursor = sp.end;
+      }
+      if (cursor < originalText.length) {
+        container.appendChild(document.createTextNode(originalText.slice(cursor)));
+      }
+    }
+
+    function updatePrivacyLivePreview() {
+      if (!anonApi) return;
+      var draft = collectPrivacyDraft();
+      var shortStems = anonApi.findShortWildcardStems(draft);
+      if (shortStems.length > 0) {
+        setBanner(
+          privacyStemWarn,
+          "Short 3-char wildcard stem(s) may cause false positives: " + shortStems.join(", ") + " (4+ chars recommended).",
+          "banner-warn"
+        );
+      } else {
+        hideBanner(privacyStemWarn);
+      }
+
+      var sample = privacyTestInput.value || "";
+      if (!sample) {
+        privacyTestCount.textContent = "0 matches";
+        clearChildren(privacyTestOutput);
+        return;
+      }
+      var eff = anonApi.buildEffectiveProfile(draft, autoSeededEmails);
+      var res = anonApi.anonymizeText(sample, eff, anonApi.createAnonymizerContext());
+      privacyTestCount.textContent = res.count + (res.count === 1 ? " match" : " matches");
+      renderMarkedText(privacyTestOutput, sample, res.spans);
+    }
+
+    function populatePrivacyForm(profile) {
+      var p = profile || (anonApi ? anonApi.createEmptyProfile() : null);
+      if (!p) return;
+      privacyNames.value = (p.owner.names || []).join("\\n");
+      privacyEmails.value = (p.owner.emails || []).join("\\n");
+      privacyPhones.value = (p.owner.phones || []).join("\\n");
+      privacyAddresses.value = (p.owner.addresses || []).join("\\n");
+      privacyBanks.value = (p.owner.bankAccounts || []).join("\\n");
+      privacyGlobalEmails.checked = Boolean(p.globalRules && p.globalRules.redactAllEmails);
+      privacyGlobalPhones.checked = Boolean(p.globalRules && p.globalRules.redactAllPhones);
+      privacyGlobalBanks.checked = Boolean(p.globalRules && p.globalRules.redactAllBankAccounts);
+      clearChildren(privacyCustomRows);
+      (p.owner.custom || []).forEach(function (rule) {
+        addCustomRuleRow(rule.label, rule.pattern);
+      });
+      renderPrivacyAutoEmails();
+      updatePrivacyLivePreview();
+    }
+
+    async function fetchAnonymizerProfile() {
+      if (!sessionToken || !anonApi) return false;
+      try {
+        var res = await fetch("/api/anonymizer-profile", {
+          headers: { Authorization: "Bearer " + sessionToken }
+        });
+        if (res.status === 401) {
+          promptReunlock("Session expired — unlock again to open Privacy settings.");
+          return false;
+        }
+        var data = await res.json().catch(function () { return {}; });
+        if (!res.ok) return false;
+        anonymizerProfile = data.profile || anonApi.createEmptyProfile();
+        anonymizerConfigured = Boolean(data.configured);
+        autoSeededEmails = Array.isArray(data.autoSeededEmails) ? data.autoSeededEmails : [];
+        renderPiiBanner();
+        return true;
+      } catch {
+        return false;
+      }
+    }
+
+    async function openPrivacyModal() {
+      if (!sessionToken || !anonApi) {
+        promptReunlock("Session expired — unlock again to edit Privacy settings.");
+        return;
+      }
+      hideBanner(privacyStatus);
+      populatePrivacyForm(anonymizerProfile);
+      privacyModalScrim.classList.remove("hidden");
+      var ok = await fetchAnonymizerProfile();
+      if (ok && !privacyModalScrim.classList.contains("hidden")) {
+        populatePrivacyForm(anonymizerProfile);
+      }
+    }
+
+    function closePrivacyModal() {
+      if (privacySaving) return;
+      privacyModalScrim.classList.add("hidden");
+    }
+
+    async function savePrivacyProfile() {
+      if (!sessionToken || !anonApi || privacySaving) return;
+      hideBanner(privacyStatus);
+      var draft = collectPrivacyDraft();
+      var validated = anonApi.validateAnonymizerProfile(draft);
+      if (!validated.ok) {
+        setBanner(privacyStatus, validated.error, "banner-err");
+        return;
+      }
+      privacySaving = true;
+      privacySaveBtn.disabled = true;
+      try {
+        var res = await fetch("/api/anonymizer-profile", {
+          method: "PUT",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: "Bearer " + sessionToken
+          },
+          body: JSON.stringify(validated.profile)
+        });
+        if (res.status === 401) {
+          promptReunlock("Session expired — unlock again to save Privacy settings.");
+          return;
+        }
+        var data = await res.json().catch(function () { return {}; });
+        if (!res.ok) {
+          setBanner(privacyStatus, data.error || "Failed to save profile.", "banner-err");
+          return;
+        }
+        anonymizerProfile = data.profile || validated.profile;
+        anonymizerConfigured = true;
+        autoSeededEmails = Array.isArray(data.autoSeededEmails) ? data.autoSeededEmails : autoSeededEmails;
+        renderPiiBanner();
+        privacyModalScrim.classList.add("hidden");
+        setBanner(opsStatus, "Saved PII anonymizer profile.", "banner-ok");
+      } catch (err) {
+        setBanner(privacyStatus, "Save error: " + ((err && err.message) || "unknown"), "banner-err");
+      } finally {
+        privacySaving = false;
+        privacySaveBtn.disabled = false;
+      }
+    }
+
+    function renderKillSwitch() {
     if (agentsEnabled) {
       ksToggleBtn.className = "rc-ks-btn rc-ks-on";
       ksLabel.textContent = "Agents ON";
@@ -467,6 +761,20 @@ export const ITEMS_JS = `(function () {
     colBadge.textContent = item.collection === "vault" ? "🔒 Vault (ZK)" : "Inbox";
     meta.appendChild(colBadge);
 
+    if (item.summary && item.summary.kind === "document") {
+      var docBadge = document.createElement("span");
+      docBadge.className = "rc-tag rc-mono";
+      docBadge.textContent = "DOC";
+      meta.appendChild(docBadge);
+      var itemMdStatus = (previewState && previewState.markdownStatus) || item.summary.markdown_status;
+      if (itemMdStatus) {
+        var mdBadge = document.createElement("span");
+        mdBadge.className = "rc-tag rc-mono" + (itemMdStatus === "no_text_layer" || itemMdStatus === "failed" ? " rc-tag-warn" : "");
+        mdBadge.textContent = itemMdStatus;
+        meta.appendChild(mdBadge);
+      }
+    }
+
     var dateInfo = document.createElement("span");
     dateInfo.className = "rc-mono muted";
     dateInfo.textContent =
@@ -533,6 +841,11 @@ export const ITEMS_JS = `(function () {
       note.className = "muted";
       note.textContent = "Preview extracted from HTML (plain text only)";
       inspectorContent.appendChild(note);
+    } else if (previewState && previewState.textSource === "markdown") {
+      var mdNote = document.createElement("div");
+      mdNote.className = "muted";
+      mdNote.textContent = "Markdown preview";
+      inspectorContent.appendChild(mdNote);
     }
 
     var bodyPre = document.createElement("pre");
@@ -563,7 +876,11 @@ export const ITEMS_JS = `(function () {
       atts.forEach(function (a) {
         var chip = document.createElement("span");
         chip.className = "rc-tag rc-mono";
-        chip.textContent = a.filename + " · " + formatBytes(a.size);
+        chip.textContent =
+          a.filename +
+          " · " +
+          formatBytes(a.size) +
+          (a.markdown_status ? " · " + a.markdown_status : "");
         attList.appendChild(chip);
       });
       attSection.appendChild(attLabel);
@@ -624,8 +941,9 @@ export const ITEMS_JS = `(function () {
       var preview;
       if (item.collection === "inbox") {
         preview = {
-          text: data.text || "",
-          textSource: data.text_source || "plain",
+          text: data.markdown || data.text || "",
+          textSource: data.text_source || (data.markdown ? "markdown" : "plain"),
+          markdownStatus: data.markdown_status || null,
           attachments: Array.isArray(data.attachments) ? data.attachments : []
         };
       } else {
@@ -635,15 +953,16 @@ export const ITEMS_JS = `(function () {
           var content = await cryptoApi.decryptVaultBody(keyRaw, item.id, data.body);
           var rawText = content.text || "";
           var rawHtml = content.html || "";
-          var textOut = rawText;
-          var textSrc = "plain";
-          if (rawText.trim().length < 200 && rawHtml.trim().length > 0) {
+          var textOut = content.markdown || rawText;
+          var textSrc = content.markdown ? "markdown" : "plain";
+          if (!content.markdown && rawText.trim().length < 200 && rawHtml.trim().length > 0) {
             textOut = cryptoApi.stripHtmlToText(rawHtml, 65536);
             textSrc = "html_stripped";
           }
           preview = {
             text: textOut,
             textSource: textSrc,
+            markdownStatus: content.markdown_status || null,
             attachments: Array.isArray(content.attachments) ? content.attachments : []
           };
         } finally {
@@ -734,6 +1053,12 @@ export const ITEMS_JS = `(function () {
         lockGlyph.title = "Vault (zero-knowledge)";
         lockGlyph.textContent = "🔒";
         subjSpan.appendChild(lockGlyph);
+      }
+      if (item.summary && item.summary.kind === "document") {
+        var rowDocBadge = document.createElement("span");
+        rowDocBadge.className = "rc-tag rc-mono rc-vault-glyph";
+        rowDocBadge.textContent = "DOC";
+        subjSpan.appendChild(rowDocBadge);
       }
       subjSpan.appendChild(document.createTextNode((item.summary && item.summary.subject) || "(no subject)"));
 
@@ -928,6 +1253,9 @@ export const ITEMS_JS = `(function () {
         if (typeof data.maxRawEmailBytes === "number" && data.maxRawEmailBytes > 0) {
           maxImportRawBytes = data.maxRawEmailBytes;
         }
+        if (typeof data.maxDocumentUploadBytes === "number" && data.maxDocumentUploadBytes > 0) {
+          maxDocumentUploadBytes = data.maxDocumentUploadBytes;
+        }
         normalizeTagsSummary(data.tagsSummary);
         await ingestRawEntries(data.items || [], true);
         cursor = data.next_before || null;
@@ -1108,6 +1436,10 @@ export const ITEMS_JS = `(function () {
     hideBanner(editStatus);
     editModalSubtitle.textContent = (item.collection === "vault" ? "🔒 " : "") + ((item.summary && item.summary.subject) || "(no subject)");
     editTagsInput.value = (item.tags || []).join(", ");
+    editDateLabel.textContent =
+      item.summary && item.summary.kind === "document"
+        ? "Original date (UTC)"
+        : "Original forwarded date (UTC)";
     editDateInput.value = (item.summary && item.summary.forwarded_date)
       ? String(item.summary.forwarded_date).slice(0, 10)
       : "";
@@ -1132,15 +1464,38 @@ export const ITEMS_JS = `(function () {
     }
   }
 
+  function isSupportedDocFile(file) {
+    var name = (file && file.name ? file.name : "").toLowerCase();
+    for (var i = 0; i < DOC_EXTS.length; i++) {
+      if (name.endsWith(DOC_EXTS[i])) return true;
+    }
+    return false;
+  }
+
+  function countQueuedDocs() {
+    var n = 0;
+    for (var i = 0; i < importQueue.length; i++) {
+      if (!isEmlFile(importQueue[i])) n++;
+    }
+    return n;
+  }
+
   function renderImportQueueSummary() {
+    var docCount = countQueuedDocs();
+    var emlCount = importQueue.length - docCount;
     if (importQueue.length === 0 && importIgnoredCount === 0) {
       importQueueSummary.textContent = "No files selected.";
-    } else if (importIgnoredCount > 0) {
-      importQueueSummary.textContent =
-        importQueue.length + " .eml file(s) ready · " + importIgnoredCount + " non-.eml ignored";
     } else {
-      importQueueSummary.textContent = importQueue.length + " .eml file(s) ready";
+      var parts = [];
+      if (emlCount > 0) parts.push(emlCount + " .eml");
+      if (docCount > 0) parts.push(docCount + " document(s)");
+      if (importIgnoredCount > 0) parts.push(importIgnoredCount + " unsupported ignored");
+      importQueueSummary.textContent = parts.join(" · ");
     }
+    if (docCount === 1) importTitleWrap.classList.remove("hidden");
+    else importTitleWrap.classList.add("hidden");
+    if (docCount >= 1) importDateWrap.classList.remove("hidden");
+    else importDateWrap.classList.add("hidden");
     importStartBtn.disabled =
       importQueue.length === 0 || importRunning || importPausedForAuth || importIndex >= importQueue.length;
     importCloseBtn.textContent = importRunning || importPausedForAuth ? "Cancel" : "Close";
@@ -1149,6 +1504,8 @@ export const ITEMS_JS = `(function () {
   function syncImportControls() {
     var locked = importRunning || importPausedForAuth;
     importTagsInput.disabled = locked;
+    importTitleInput.disabled = locked;
+    importDateInput.disabled = locked;
     importFilesBtn.disabled = locked;
     importFolderBtn.disabled = locked;
     var colBtns = importColSeg.querySelectorAll("button");
@@ -1176,12 +1533,23 @@ export const ITEMS_JS = `(function () {
     importProgressFill.style.width = total > 0 ? Math.round((done / total) * 100) + "%" : "0%";
   }
 
-  function appendImportFailure(filename, reason) {
+  function appendImportStatusRow(filename, badgeText, detail, kind) {
     importFailuresEl.classList.remove("hidden");
     var row = document.createElement("div");
-    row.className = "rc-import-failure-row rc-mono";
-    row.textContent = filename + " — " + reason;
+    row.className = "rc-import-status-row rc-mono " + (kind === "ok" ? "rc-import-ok" : kind === "warn" ? "rc-import-warn" : "rc-import-failure-row");
+    if (badgeText) {
+      var badge = document.createElement("span");
+      badge.className = "badge";
+      badge.textContent = badgeText;
+      row.appendChild(badge);
+      row.appendChild(document.createTextNode(" "));
+    }
+    row.appendChild(document.createTextNode(detail ? filename + " — " + detail : filename));
     importFailuresEl.appendChild(row);
+  }
+
+  function appendImportFailure(filename, reason) {
+    appendImportStatusRow(filename, "", reason, "err");
   }
 
   function isEmlFile(file) {
@@ -1207,7 +1575,7 @@ export const ITEMS_JS = `(function () {
     for (var i = 0; i < files.length; i++) {
       var f = files[i];
       if (!f) continue;
-      if (isEmlFile(f)) importQueue.push(f);
+      if (isEmlFile(f) || isSupportedDocFile(f)) importQueue.push(f);
       else importIgnoredCount++;
     }
     importQueue.sort(function (a, b) {
@@ -1317,6 +1685,8 @@ export const ITEMS_JS = `(function () {
     importPausedForAuth = false;
     importReauthBusy = false;
     importReauthPass.value = "";
+    importTitleInput.value = "";
+    importDateInput.value = "";
     importFilesInput.value = "";
     importFolderInput.value = "";
     clearChildren(importFailuresEl);
@@ -1380,10 +1750,16 @@ export const ITEMS_JS = `(function () {
       qs += "&tags=" + encodeURIComponent(tagCheck.tags.join(","));
     }
 
+    var singleDoc = countQueuedDocs() === 1;
+    var docTitle = singleDoc ? (importTitleInput.value || "").trim() : "";
+    var docDate = (importDateInput.value || "").trim();
+
     try {
       while (importIndex < importQueue.length && !importCancelled) {
         var file = importQueue[importIndex];
-        var fname = file.name || "email.eml";
+        var isEml = isEmlFile(file);
+        var fname = file.name || (isEml ? "email.eml" : "document");
+        var sizeLimit = isEml ? maxImportRawBytes : maxDocumentUploadBytes;
         if (file.size === 0) {
           importFailedCount++;
           appendImportFailure(fname, "Empty file");
@@ -1391,9 +1767,9 @@ export const ITEMS_JS = `(function () {
           updateImportProgress();
           continue;
         }
-        if (file.size > maxImportRawBytes) {
+        if (file.size > sizeLimit) {
           importFailedCount++;
-          appendImportFailure(fname, "Exceeds " + formatBytes(maxImportRawBytes) + " limit");
+          appendImportFailure(fname, "Exceeds " + formatBytes(sizeLimit) + " limit");
           importIndex++;
           updateImportProgress();
           continue;
@@ -1403,15 +1779,37 @@ export const ITEMS_JS = `(function () {
         importAbort = controller;
         var res;
         try {
-          res = await fetch("/api/import/eml?" + qs, {
-            method: "POST",
-            headers: {
-              "Content-Type": "message/rfc822",
-              Authorization: "Bearer " + sessionToken
-            },
-            body: file,
-            signal: controller.signal
-          });
+          if (isEml) {
+            res = await fetch("/api/import/eml?" + qs, {
+              method: "POST",
+              headers: {
+                "Content-Type": "message/rfc822",
+                Authorization: "Bearer " + sessionToken
+              },
+              body: file,
+              signal: controller.signal
+            });
+          } else {
+            var meta = {
+              collection: importCollection,
+              tags: tagCheck.tags,
+              filename: fname,
+              contentType: file.type || ""
+            };
+            if (docTitle) meta.title = docTitle;
+            if (docDate) meta.date = docDate;
+            var metaB64 = cryptoApi.toBase64Url(new TextEncoder().encode(JSON.stringify(meta)));
+            res = await fetch("/api/import/document", {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/octet-stream",
+                "X-Gate-Meta": metaB64,
+                Authorization: "Bearer " + sessionToken
+              },
+              body: file,
+              signal: controller.signal
+            });
+          }
         } catch (err) {
           if (err && err.name === "AbortError") {
             break;
@@ -1439,6 +1837,25 @@ export const ITEMS_JS = `(function () {
         if (res.status === 201 && data.status === "imported") {
           importImportedCount++;
           importRefreshNeeded = true;
+          if (!isEml && data.markdown_status) {
+            if (data.markdown_status === "ok" || data.markdown_status === "inline_text") {
+              appendImportStatusRow(fname, data.markdown_status, "", "ok");
+            } else if (data.markdown_status === "truncated") {
+              appendImportStatusRow(
+                fname,
+                "truncated",
+                "Markdown truncated to fit size cap",
+                "warn"
+              );
+            } else {
+              appendImportStatusRow(
+                fname,
+                data.markdown_status,
+                "Saved original only",
+                "warn"
+              );
+            }
+          }
         } else if (res.status === 200 && data.status === "duplicate") {
           importDuplicateCount++;
         } else {
@@ -1677,6 +2094,7 @@ export const ITEMS_JS = `(function () {
         unlockSection.classList.add("hidden");
         itemsSection.classList.remove("hidden");
         renderAll();
+        fetchAnonymizerProfile();
       }
     }
   });
@@ -1708,6 +2126,28 @@ export const ITEMS_JS = `(function () {
   });
   loadAllBtn.addEventListener("click", loadAllItems);
   refreshBtn.addEventListener("click", refreshItems);
+  privacyBtn.addEventListener("click", openPrivacyModal);
+  piiBannerBtn.addEventListener("click", openPrivacyModal);
+  privacyAddCustomBtn.addEventListener("click", function () { addCustomRuleRow("", ""); });
+  privacyCancelBtn.addEventListener("click", closePrivacyModal);
+  privacySaveBtn.addEventListener("click", savePrivacyProfile);
+  privacyModalScrim.addEventListener("click", function (ev) {
+    if (ev.target === privacyModalScrim) closePrivacyModal();
+  });
+  [
+    privacyNames,
+    privacyEmails,
+    privacyPhones,
+    privacyAddresses,
+    privacyBanks,
+    privacyGlobalEmails,
+    privacyGlobalPhones,
+    privacyGlobalBanks,
+    privacyTestInput
+  ].forEach(function (el) {
+    el.addEventListener("input", updatePrivacyLivePreview);
+    el.addEventListener("change", updatePrivacyLivePreview);
+  });
   importBtn.addEventListener("click", openImportModal);
   loadCancelBtn.addEventListener("click", function () { cancelLoadAll = true; });
   importColSeg.addEventListener("click", function (ev) {
@@ -1828,6 +2268,8 @@ export const ITEMS_JS = `(function () {
     if (ev.key === "Escape") {
       if (!editModalScrim.classList.contains("hidden")) {
         closeEditModal();
+      } else if (!privacyModalScrim.classList.contains("hidden")) {
+        closePrivacyModal();
       } else if (!importModalScrim.classList.contains("hidden")) {
         if (!importRunning && !importPausedForAuth) closeImportModal();
       } else if (inInput) {
@@ -1838,7 +2280,7 @@ export const ITEMS_JS = `(function () {
       }
       return;
     }
-    if (inInput || !editModalScrim.classList.contains("hidden") || !importModalScrim.classList.contains("hidden")) return;
+    if (inInput || !editModalScrim.classList.contains("hidden") || !privacyModalScrim.classList.contains("hidden") || !importModalScrim.classList.contains("hidden")) return;
     if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
 
     var visible = getFilteredItems();
@@ -1872,6 +2314,9 @@ export const ITEMS_JS = `(function () {
     } else if (ev.key === "r") {
       ev.preventDefault();
       refreshItems();
+    } else if (ev.key === "p") {
+      ev.preventDefault();
+      openPrivacyModal();
     } else if (ev.key === "i") {
       ev.preventDefault();
       openImportModal();

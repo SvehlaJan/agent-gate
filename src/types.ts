@@ -1,6 +1,30 @@
 import type { GateDO } from "./gate-do";
 
+export type {
+  AnonymizerContext,
+  AnonymizerGlobalRules,
+  AnonymizerOwnerConfig,
+  AnonymizerProfileV1,
+  AnonymizeResult,
+  CustomPiiRule,
+  ProfileValidationResult,
+  RedactionSpan,
+} from "./anonymizer";
+
 export type Collection = "inbox" | "vault";
+
+export type ItemKind = "email" | "document";
+
+export type MarkdownStatus =
+  | "ok"
+  | "truncated"
+  | "inline_text"
+  | "no_text_layer"
+  | "image_raw_only"
+  | "unsupported"
+  | "too_large"
+  | "failed"
+  | "skipped_budget";
 
 export type EnvelopeAlg = "A256GCM" | "RSA-OAEP-256+A256GCM";
 
@@ -9,6 +33,7 @@ export type AccessRequestStatus = "pending" | "approved" | "denied";
 export interface Env {
   GATE_DO: DurableObjectNamespace<GateDO>;
   BLOBS: R2Bucket;
+  AI?: Ai;
 
   // [vars] (docs/ARCHITECTURE.md §12)
   PUBLIC_BASE_URL: string;
@@ -50,19 +75,25 @@ export interface AttachmentMetadata {
   filename: string;
   content_type: string;
   size: number;
+  has_markdown?: boolean;
+  markdown_status?: MarkdownStatus;
 }
 
 export interface AttachmentDescriptor extends AttachmentMetadata {
   blob_key: string;
   iv: string;
+  markdown?: string | null;
+  markdown_truncated?: boolean;
 }
 
 export interface ItemMetadata {
+  kind?: ItemKind;
   from: string;
   forwarded_from: string | null;
   forwarded_date?: string | null;
   subject: string;
   date: string;
+  markdown_status?: MarkdownStatus;
   attachments: AttachmentMetadata[];
 }
 
@@ -75,11 +106,15 @@ export interface ItemHeaders {
 }
 
 export interface ItemContent {
+  kind?: ItemKind;
   headers: ItemHeaders;
   forwarded_from: string | null;
   forwarded_date?: string | null;
   text: string | null;
   html: string | null;
+  markdown?: string | null;
+  markdown_status?: MarkdownStatus;
+  markdown_truncated?: boolean;
   attachments: AttachmentDescriptor[];
 }
 
@@ -99,6 +134,12 @@ export interface SealedBodyEnvelope {
   v: 1;
   alg: EnvelopeAlg;
   body: SealedPayload;
+}
+
+export interface SealedConfigEnvelope {
+  v: 1;
+  alg: "A256GCM";
+  payload: SealedPayload;
 }
 
 export interface KdfParams {
@@ -171,66 +212,111 @@ export interface PutItemInput {
   body: SealedBodyEnvelope;
 }
 
-export interface TagsListResult {
-  inbox: { total: number; tags: Record<string, number> };
-  vault: { total: number; tags: Record<string, number> };
-}
+export type AccessRequestKind = "vault" | "inbox_raw";
 
-export interface InboxListParams {
-  tags?: string[];
-  from?: string;
-  q?: string;
-  since?: number;
-  until?: number;
-  has_attachments?: boolean;
-  before?: string;
-  after?: string;
-  limit?: number;
-}
+export type ReleaseMode = "markdown" | "raw";
 
-export interface InboxListItem {
+export type InboxSortOrder = "date_desc" | "date_asc" | "ingested_desc";
+
+export interface InboxCursorPayload {
+  v: 1;
+  sort: InboxSortOrder;
+  key: number | null;
   id: string;
-  created_at: number;
-  tags: string[];
-  metadata: ItemMetadata;
 }
 
-export interface InboxListResult {
-  items: InboxListItem[];
-  next_before: string | null;
+export interface VaultRequestParams {
+  since?: string | null;
+  until?: string | null;
 }
 
-export type InlineCandidateAttachment = AttachmentDescriptor;
-
-export interface InboxReadDoItem {
-  id: string;
-  created_at: number;
-  tags: string[];
-  content: {
-    headers: ItemHeaders;
-    forwarded_from: string | null;
-    forwarded_date: string | null;
-    text: string | null;
-    html: string | null;
-  };
-  has_html: boolean;
-  inline_candidates: InlineCandidateAttachment[];
-  downloadable_attachments: DownloadableAttachment[];
+export interface InboxRawRequestParams {
+  ids: string[];
 }
 
-export interface InboxReadDoResult {
-  disabled?: boolean;
-  items: InboxReadDoItem[];
-  missing: string[];
-  truncated: string[];
-}
-
-export interface InlineAttachment {
+export interface CanonicalAttachment {
   index: number;
   filename: string;
   content_type: string;
   size: number;
-  text: string;
+  markdown_status?: MarkdownStatus;
+  markdown?: string | null;
+  markdown_truncated?: boolean;
+  download_url?: string;
+  expires_in_seconds?: number;
+  single_use?: true;
+}
+
+export interface CanonicalItem {
+  id: string;
+  kind: ItemKind;
+  date: string;
+  ingested_at: string;
+  tags: string[];
+  sender: string | null;
+  subject: string;
+  markdown_status?: MarkdownStatus;
+  match_snippet?: string;
+  markdown?: string | null;
+  markdown_truncated?: boolean;
+  total_chars?: number;
+  has_html?: boolean;
+  html?: string | null;
+  attachments: CanonicalAttachment[];
+}
+
+export interface TagsListResult {
+  inbox: {
+    total: number;
+    oldest_date: string | null;
+    newest_date: string | null;
+    tags: Record<string, number>;
+  };
+  vault: {
+    total: number;
+    tags: Record<string, number>;
+  };
+}
+
+export interface InboxCandidateQuery {
+  tags?: string[];
+  exclude_tags?: string[];
+  kind?: ItemKind;
+  since?: number;
+  until?: number;
+  sort?: InboxSortOrder;
+  cursor?: { key: number | null; id: string };
+  limit: number;
+}
+
+export interface InboxCandidateRow {
+  id: string;
+  created_at: number;
+  effective_date_ms: number;
+  tags: string[];
+  metadata: ItemMetadata;
+}
+
+export interface InboxCandidateResult {
+  rows: InboxCandidateRow[];
+  has_more: boolean;
+}
+
+export interface SealedInboxBodyRow {
+  id: string;
+  created_at: number;
+  effective_date_ms: number;
+  tags: string[];
+  metadata: ItemMetadata | null;
+  body_json: string;
+}
+
+export interface SealedVaultBodyRow {
+  id: string;
+  created_at: number;
+  tags: string[];
+  summary_json: string | null;
+  body_json: string;
 }
 
 export interface DownloadableAttachment {
@@ -241,6 +327,15 @@ export interface DownloadableAttachment {
   download_url: string;
   expires_in_seconds: number;
   single_use: true;
+}
+
+export interface DownloadableSpec {
+  index: number;
+  filename: string;
+  content_type: string;
+  size: number;
+  blob_key: string;
+  iv: string;
 }
 
 export interface ApproveItemSummary {
@@ -254,26 +349,72 @@ export interface ApproveItemSummary {
 export type ApproveContextResult =
   | {
       status: "ok";
+      kind: "vault";
       requestId: string;
       agentId: string;
       reason: string;
       tags: string[];
+      since: string | null;
+      until: string | null;
+      raw: boolean;
       createdAt: number;
       items: ApproveItemSummary[];
       next_before: string | null;
     }
+  | {
+      status: "ok";
+      kind: "inbox_raw";
+      requestId: string;
+      agentId: string;
+      reason: string;
+      requestedIds: string[];
+      createdAt: number;
+    }
   | { status: "not_found" }
   | { status: "gone" };
+
+export type PendingRequestMeta =
+  | {
+      status: "ok";
+      requestId: string;
+      agentId: string;
+      kind: AccessRequestKind;
+      includeRaw: boolean;
+      requestParams: VaultRequestParams | InboxRawRequestParams | null;
+      expiresAt: number;
+    }
+  | { status: "not_found" }
+  | { status: "gone" }
+  | { status: "disabled" };
 
 export interface VaultBodyPreview {
   wrappedKey: string;
   body: SealedPayload;
 }
 
-export interface SubmitDecisionInput {
+export interface CommitReleaseItem {
+  id: string;
+  kind: ItemKind;
+  date: string;
+  ingested_at: string;
+  tags: string[];
+  sender: string | null;
+  subject: string;
+  markdown_status?: MarkdownStatus;
+  markdown?: string | null;
+  markdown_truncated?: boolean;
+  has_html: boolean;
+  html?: string | null;
+  attachments: CanonicalAttachment[];
+  downloadable_specs: DownloadableSpec[];
+  itemKeyB64Url: string | null;
+}
+
+export interface CommitReleaseInput {
   requestId: string;
-  decision: "approve" | "deny";
-  items?: Array<{ id: string; itemKey: string }>;
+  kind: AccessRequestKind;
+  releaseMode: ReleaseMode;
+  items: CommitReleaseItem[];
   nowMs?: number;
 }
 
@@ -282,25 +423,13 @@ export type SubmitDecisionResult =
   | { ok: true; decision: "denied" }
   | { ok: false; status: number; errorCode: string; message: string };
 
-export interface VaultReleaseDoItem {
-  id: string;
-  created_at: number;
-  tags: string[];
-  content: {
-    headers: ItemHeaders;
-    forwarded_from: string | null;
-    forwarded_date: string | null;
-    text: string | null;
-    html: string | null;
-  };
-  has_html: boolean;
-  inline_candidates: InlineCandidateAttachment[];
-  downloadable_attachments: DownloadableAttachment[];
-  itemKeyB64Url: string | null;
-}
-
-export type VaultClaimResult =
-  | { status: "approved"; items: VaultReleaseDoItem[] }
+export type AccessClaimResult =
+  | {
+      status: "approved";
+      kind: AccessRequestKind;
+      release_mode: ReleaseMode;
+      items: CanonicalItem[];
+    }
   | { status: "denied" }
   | { status: "pending"; request_id: string; expires_in_seconds: number }
   | { status: "expired" }
@@ -347,11 +476,14 @@ export interface ItemsDeleteInfoResult {
 export interface InboxBodyPreview {
   id: string;
   collection: "inbox";
+  kind?: ItemKind;
   headers: ItemHeaders;
   forwarded_from: string | null;
   forwarded_date: string | null;
   text: string | null;
-  text_source: "plain" | "html_stripped";
+  markdown?: string | null;
+  markdown_status?: MarkdownStatus;
+  text_source: "plain" | "html_stripped" | "markdown";
   has_html: boolean;
   attachments: AttachmentMetadata[];
 }

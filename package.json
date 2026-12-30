@@ -7,7 +7,8 @@
     "dev": "wrangler dev",
     "test": "vitest run",
     "test:node": "node --test tests/node/*.test.mjs",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "sync:anonymizer": "node scripts/sync-anonymizer-asset.mjs"
   },
   "dependencies": {
     "postal-mime": "4.3.0"

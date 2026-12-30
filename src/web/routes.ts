@@ -1,3 +1,5 @@
+import { validateAnonymizerProfile } from "../anonymizer";
+import { ANONYMIZER_JS } from "../assets/anonymizer-js";
 import { APPROVE_JS } from "../assets/approve-js";
 import { CRYPTO_JS } from "../assets/crypto-js";
 import { ITEMS_JS } from "../assets/items-js";
@@ -7,6 +9,11 @@ import { type BlobStore, R2BlobStore } from "../blobs";
 import { LIMITS, parseConfig } from "../config";
 import {
   fromBase64Url,
+  importAesKey,
+  openInboxBody,
+  openVaultBody,
+  openVaultSummary,
+  sealAnonymizerProfile,
   sha256Base64Url,
   sha256TimingSafeEqual,
   signSessionToken,
@@ -14,10 +21,39 @@ import {
 } from "../crypto";
 import { parseStrictIso8601 } from "../date";
 import { type ImportEmlParams, importRawEml } from "../email";
+import { importDocument } from "../ingest/document";
+import { sanitizeAttachmentFilename } from "../ingest/forward";
+import {
+  type ToMarkdownFn,
+  createWorkersAiToMarkdown,
+  resolveDocumentContentType,
+} from "../ingest/markdown";
 import type { GateDO } from "../gate-do";
 import { computeIpTag, logEvent } from "../log";
+import {
+  anonymizeFullItem,
+  buildDecryptedInboxPreview,
+  loadAnonymizerProfile,
+  resolvePrimaryMarkdown,
+  resolveRawSender,
+} from "../release";
 import { sendThrottledErrorAlert } from "../telegram";
-import type { AppConfig, Collection, Env, SealedPayload } from "../types";
+import type {
+  AppConfig,
+  CanonicalAttachment,
+  Collection,
+  CommitReleaseItem,
+  DownloadableSpec,
+  Env,
+  InboxRawRequestParams,
+  ItemContent,
+  ItemKind,
+  ItemMetadata,
+  ReleaseMode,
+  SealedBodyEnvelope,
+  SealedPayload,
+  SealedSummaryEnvelope,
+} from "../types";
 import {
   assetResponse,
   checkMutatingOriginAndContentType,
@@ -78,7 +114,7 @@ const APPROVE_PAGE_BODY = `
 
   <section id="review-section" class="rc-window rc-window-narrow hidden">
     <div class="rc-approve-head">
-      <div class="rc-brand"><span class="rc-glyph">◈</span>Vault Access Request <span id="req-heading" class="rc-tag rc-mono"></span></div>
+      <div class="rc-brand"><span class="rc-glyph">◈</span><span id="req-title">Access Request</span> <span id="req-heading" class="rc-tag rc-mono"></span></div>
       <div id="req-tags" class="rc-mono muted"></div>
     </div>
     <div class="rc-approve-body">
@@ -88,9 +124,40 @@ const APPROVE_PAGE_BODY = `
         <div>Approved items are disclosed to the agent, its LLM provider, and its local transcripts.</div>
       </div>
 
+      <div id="inbox-raw-warn" class="banner banner-err hidden">
+        <strong>Raw inbox disclosure:</strong> Unchecked parts are withheld. Selected text, raw HTML, and attachments bypass anonymization.
+      </div>
+
+      <div id="raw-mode-panel" class="rc-raw-mode-panel hidden">
+        <div class="banner banner-warn">
+          <strong>Agent requested RAW un-anonymized files &amp; HTML.</strong> Choose how to release selected items:
+        </div>
+        <div class="rc-raw-mode-options">
+          <label class="toggle-label">
+            <input id="mode-markdown-radio" type="radio" name="release-mode" value="markdown" checked>
+            Anonymized Markdown only (recommended)
+          </label>
+          <label class="toggle-label">
+            <input id="mode-raw-radio" type="radio" name="release-mode" value="raw">
+            Raw files &amp; HTML (discloses original PII)
+          </label>
+        </div>
+      </div>
+
+      <div id="date-range-bar" class="rc-date-range-bar hidden">
+        <span id="date-range-pill" class="badge badge-offtag rc-mono"></span>
+        <span id="date-range-note" class="muted"></span>
+        <button id="clear-date-filter-btn" type="button" class="rc-btn-xs">Clear date filter / Show all</button>
+      </div>
+
+      <div id="extra-terms-bar" class="hidden">
+        <label for="extra-terms-input">Extra terms to redact (this release only, comma or newline separated)</label>
+        <textarea id="extra-terms-input" class="rc-input-field rc-textarea" rows="2" placeholder="Optional third-party names or identifiers"></textarea>
+      </div>
+
       <div id="review-status" class="banner hidden" role="status"></div>
 
-      <div class="controls">
+      <div id="vault-controls" class="controls">
         <input id="search-input" class="rc-input-field" type="search" placeholder="Filter loaded items (subject, sender, filename)">
         <label class="toggle-label">
           <input id="show-all-toggle" type="checkbox">
@@ -164,6 +231,7 @@ const ITEMS_PAGE_BODY = `
         </select>
         <button id="sort-toggle-btn" type="button" class="rc-btn">Orig ↓</button>
         <button id="refresh-btn" type="button" class="rc-btn">Refresh</button>
+        <button id="privacy-btn" type="button" class="rc-btn">Privacy</button>
         <button id="import-btn" type="button" class="rc-btn">Import</button>
         <button id="load-all-btn" type="button" class="rc-btn">Load all</button>
         <button id="lock-btn" type="button" class="rc-btn">Lock</button>
@@ -171,6 +239,11 @@ const ITEMS_PAGE_BODY = `
     </div>
 
     <div id="tag-chips" class="rc-chip-strip" role="group" aria-label="Tags"></div>
+
+    <div id="pii-unconfigured-banner" class="rc-pii-banner hidden" role="status">
+      <span>PII profile not set — only your forwarding email, cards, national IDs, and secrets are redacted.</span>
+      <button id="pii-banner-btn" type="button" class="rc-btn-xs">Configure</button>
+    </div>
 
     <div id="load-progress" class="rc-progress-wrap hidden" role="status">
       <span id="load-progress-label" class="rc-mono">Loading…</span>
@@ -211,6 +284,7 @@ const ITEMS_PAGE_BODY = `
         <span class="rc-hint"><kbd class="rc-kbd">X</kbd> Select</span>
         <span class="rc-hint"><kbd class="rc-kbd">E</kbd> Edit</span>
         <span class="rc-hint"><kbd class="rc-kbd">R</kbd> Refresh</span>
+        <span class="rc-hint"><kbd class="rc-kbd">P</kbd> Privacy</span>
         <span class="rc-hint"><kbd class="rc-kbd">I</kbd> Import</span>
         <span class="rc-hint"><kbd class="rc-kbd">/</kbd> Search</span>
         <span class="rc-hint"><kbd class="rc-kbd">L</kbd> Lock</span>
@@ -235,7 +309,7 @@ const ITEMS_PAGE_BODY = `
             <input id="edit-tags-input" class="rc-input-field" type="text" placeholder="tax, invoice">
           </div>
           <div>
-            <label for="edit-date-input">Original forwarded date (UTC)</label>
+            <label id="edit-date-label" for="edit-date-input">Original forwarded date (UTC)</label>
             <input id="edit-date-input" class="rc-input-field rc-mono" type="date">
             <div id="edit-date-note" class="muted rc-mono"></div>
           </div>
@@ -252,8 +326,8 @@ const ITEMS_PAGE_BODY = `
     <div class="rc-modal">
       <div class="rc-modal-head">
         <div>
-          <div id="import-modal-title" class="item-subject">Import .eml files</div>
-          <div class="muted">Upload exported emails directly into Inbox or Vault</div>
+          <div id="import-modal-title" class="item-subject">Import emails &amp; documents</div>
+          <div class="muted">Upload .eml emails or standalone documents (PDF, Office, TXT/MD/CSV/ICS, images)</div>
         </div>
         <kbd class="rc-kbd" aria-hidden="true">Esc</kbd>
       </div>
@@ -270,13 +344,21 @@ const ITEMS_PAGE_BODY = `
           <label for="import-tags-input">Tags for batch (comma-separated, max 5)</label>
           <input id="import-tags-input" class="rc-input-field" type="text" placeholder="alza, purchases">
         </div>
+        <div id="import-title-wrap" class="hidden">
+          <label for="import-title-input">Document title (optional, single document only)</label>
+          <input id="import-title-input" class="rc-input-field" type="text" placeholder="Defaults to filename">
+        </div>
+        <div id="import-date-wrap" class="hidden">
+          <label for="import-date-input">Document date (UTC, optional)</label>
+          <input id="import-date-input" class="rc-input-field rc-mono" type="date">
+        </div>
         <div id="import-dropzone" class="rc-dropzone">
-          <div>Drop .eml files or a folder here</div>
+          <div>Drop .eml files, documents, or a folder here</div>
           <div class="rc-dropzone-actions">
-            <button id="import-files-btn" type="button" class="rc-btn">Choose .eml files</button>
+            <button id="import-files-btn" type="button" class="rc-btn">Choose files</button>
             <button id="import-folder-btn" type="button" class="rc-btn">Choose folder</button>
           </div>
-          <input id="import-files-input" type="file" accept=".eml,message/rfc822" multiple class="hidden">
+          <input id="import-files-input" type="file" accept=".eml,message/rfc822,.pdf,.docx,.odt,.xlsx,.xlsm,.xlsb,.xls,.ods,.numbers,.csv,.txt,.md,.ics,.json,.xml,.html,.htm,.png,.jpg,.jpeg,.webp,.gif,.bmp,.svg" multiple class="hidden">
           <input id="import-folder-input" type="file" webkitdirectory multiple class="hidden">
         </div>
         <div id="import-queue-summary" class="rc-mono muted">No files selected.</div>
@@ -300,6 +382,71 @@ const ITEMS_PAGE_BODY = `
       </div>
     </div>
   </div>
+
+  <div id="privacy-modal-scrim" class="rc-modal-scrim hidden" role="dialog" aria-modal="true" aria-labelledby="privacy-modal-title">
+    <div class="rc-modal rc-modal-wide">
+      <div class="rc-modal-head">
+        <div>
+          <div id="privacy-modal-title" class="item-subject">Personal PII Anonymizer</div>
+          <div class="muted">Encrypted at rest with INBOX_KEY; applied to both inbox and vault Markdown releases.</div>
+        </div>
+        <kbd class="rc-kbd" aria-hidden="true">Esc</kbd>
+      </div>
+      <div class="rc-modal-body rc-modal-scroll">
+        <div id="privacy-status" class="banner hidden" role="status"></div>
+        <div id="privacy-stem-warn" class="banner banner-warn hidden" role="status"></div>
+        <div>
+          <label for="privacy-names">Names &amp; stems (one per line)</label>
+          <textarea id="privacy-names" class="rc-input-field rc-textarea" rows="3" placeholder="Jan* Novák*"></textarea>
+          <div class="muted">Multi-word stems allowed, e.g. Jan* Novák*. For fleeting vowels, add both Pavel and Pavl*.</div>
+        </div>
+        <div>
+          <label for="privacy-emails">Emails (one per line)</label>
+          <div id="privacy-auto-emails" class="rc-pii-chips"></div>
+          <textarea id="privacy-emails" class="rc-input-field rc-textarea" rows="2" placeholder="me@example.com"></textarea>
+          <div class="muted">Auto-seeded forwarding emails are shown above; +tag subaddresses match automatically.</div>
+        </div>
+        <div>
+          <label for="privacy-phones">Phones (one per line)</label>
+          <textarea id="privacy-phones" class="rc-input-field rc-textarea" rows="2" placeholder="+420 123 456 789"></textarea>
+          <div class="muted">Format-agnostic with non-digit boundaries and generic +CC / 00CC prefix matching.</div>
+        </div>
+        <div>
+          <label for="privacy-addresses">Addresses (one per line)</label>
+          <textarea id="privacy-addresses" class="rc-input-field rc-textarea" rows="2" placeholder="Korunní 42*"></textarea>
+        </div>
+        <div>
+          <label for="privacy-banks">Bank accounts &amp; IBANs (one per line)</label>
+          <textarea id="privacy-banks" class="rc-input-field rc-textarea" rows="2" placeholder="19-2000145399/0800"></textarea>
+          <div class="muted">CZ/SK domestic &harr; IBAN and PL IBAN &harr; 26-digit NRB twins match automatically.</div>
+        </div>
+        <div>
+          <div class="rc-custom-head">
+            <label>Custom rules (e.g. slashless RČ, personal IČO / DIČ / NIP)</label>
+            <button id="privacy-add-custom-btn" type="button" class="rc-btn-xs">+ Add rule</button>
+          </div>
+          <div id="privacy-custom-rows" class="rc-custom-list"></div>
+        </div>
+        <div class="rc-pii-toggles">
+          <label class="toggle-label"><input id="privacy-global-emails" type="checkbox"> Redact all emails</label>
+          <label class="toggle-label"><input id="privacy-global-phones" type="checkbox"> Redact all phones</label>
+          <label class="toggle-label"><input id="privacy-global-banks" type="checkbox"> Redact all bank accounts / IBANs</label>
+        </div>
+        <div class="rc-pii-scratchpad">
+          <div class="rc-custom-head">
+            <label for="privacy-test-input">Test Anonymizer</label>
+            <span id="privacy-test-count" class="rc-tag rc-mono">0 matches</span>
+          </div>
+          <textarea id="privacy-test-input" class="rc-input-field rc-textarea" rows="3" placeholder="Paste sample text, URLs, card numbers, RČ, or PESEL to preview redactions…"></textarea>
+          <div id="privacy-test-output" class="rc-pii-preview rc-mono"></div>
+        </div>
+      </div>
+      <div class="rc-modal-foot">
+        <button id="privacy-cancel-btn" type="button">Cancel</button>
+        <button id="privacy-save-btn" type="button" class="primary">Save profile</button>
+      </div>
+    </div>
+  </div>
 </main>`;
 
 const TAG_RE = /^[a-z0-9-]{1,32}$/;
@@ -308,6 +455,131 @@ const PATCH_ITEM_ALLOWED_KEYS = new Set(["tags", "forwarded_date", "summary"]);
 const SUMMARY_ALLOWED_KEYS = new Set(["iv", "ct"]);
 const BULK_TAGS_ALLOWED_KEYS = new Set(["ids", "add", "remove"]);
 const BULK_DELETE_ALLOWED_KEYS = new Set(["ids"]);
+const DOC_META_ALLOWED_KEYS = new Set([
+  "collection",
+  "tags",
+  "filename",
+  "contentType",
+  "title",
+  "date",
+]);
+const metaUtf8Decoder = new TextDecoder("utf-8", { fatal: true });
+
+function parseGateMetaHeader(
+  rawHeader: string | null,
+):
+  | {
+      ok: true;
+      collection: Collection;
+      tags: string[];
+      filename: string;
+      contentType: string;
+      title?: string;
+      date: string | null;
+    }
+  | { ok: false; message: string } {
+  if (!rawHeader || rawHeader.trim().length === 0) {
+    return { ok: false, message: "Missing X-Gate-Meta header" };
+  }
+  if (rawHeader.length > Math.ceil((LIMITS.X_GATE_META_MAX_BYTES * 4) / 3) + 4) {
+    return { ok: false, message: "X-Gate-Meta header exceeds 4 KB limit" };
+  }
+  let decoded: string;
+  try {
+    const bytes = fromBase64Url(rawHeader.trim());
+    if (bytes.byteLength === 0 || bytes.byteLength > LIMITS.X_GATE_META_MAX_BYTES) {
+      return { ok: false, message: "X-Gate-Meta header exceeds 4 KB limit" };
+    }
+    decoded = metaUtf8Decoder.decode(bytes);
+  } catch {
+    return { ok: false, message: "X-Gate-Meta header must be valid base64url UTF-8 JSON" };
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(decoded);
+  } catch {
+    return { ok: false, message: "X-Gate-Meta header contains malformed JSON" };
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { ok: false, message: "X-Gate-Meta must be a JSON object" };
+  }
+  const obj = parsed as Record<string, unknown>;
+  for (const k of Object.keys(obj)) {
+    if (!DOC_META_ALLOWED_KEYS.has(k)) {
+      return { ok: false, message: "X-Gate-Meta contains unrecognized field" };
+    }
+  }
+
+  if (obj.collection !== "inbox" && obj.collection !== "vault") {
+    return { ok: false, message: "collection must be 'inbox' or 'vault'" };
+  }
+
+  let tags: string[] = [];
+  if (obj.tags !== undefined) {
+    const tRes = normalizeAndValidateTags(obj.tags, LIMITS.MAX_TAGS);
+    if (!tRes.ok) return tRes;
+    tags = tRes.tags;
+  }
+
+  if (typeof obj.filename !== "string" || obj.filename.trim().length === 0) {
+    return { ok: false, message: "filename is required" };
+  }
+  if (obj.filename.length > LIMITS.MAX_FILENAME_CHARS) {
+    return { ok: false, message: `filename exceeds ${LIMITS.MAX_FILENAME_CHARS} chars` };
+  }
+  const safeFilename = sanitizeAttachmentFilename(obj.filename, 0);
+
+  if (obj.contentType !== undefined && typeof obj.contentType !== "string") {
+    return { ok: false, message: "contentType must be a string" };
+  }
+  const mimeRes = resolveDocumentContentType(
+    typeof obj.contentType === "string" ? obj.contentType : undefined,
+    safeFilename,
+  );
+  if (!mimeRes.ok) {
+    return { ok: false, message: mimeRes.message };
+  }
+
+  let title: string | undefined;
+  if (obj.title !== undefined && obj.title !== null) {
+    if (typeof obj.title !== "string") {
+      return { ok: false, message: "title must be a string" };
+    }
+    const trimmed = obj.title.replace(/[\x00-\x1f\x7f]/g, "").trim();
+    if (trimmed.length > LIMITS.MAX_SUBJECT_CHARS) {
+      return { ok: false, message: `title exceeds ${LIMITS.MAX_SUBJECT_CHARS} chars` };
+    }
+    if (trimmed.length > 0) title = trimmed;
+  }
+
+  let date: string | null = null;
+  if (obj.date !== undefined && obj.date !== null && obj.date !== "") {
+    if (typeof obj.date !== "string") {
+      return { ok: false, message: "date must be an ISO-8601 string or null" };
+    }
+    const parsedMs = parseStrictIso8601(obj.date.trim());
+    if (parsedMs === null) {
+      return { ok: false, message: "date must be a valid strict ISO-8601 string" };
+    }
+    const minMs = Date.UTC(LIMITS.MIN_FORWARDED_DATE_YEAR, 0, 1);
+    const maxMs = Date.now() + LIMITS.FORWARDED_DATE_FUTURE_SKEW_MS;
+    if (parsedMs < minMs || parsedMs > maxMs) {
+      return { ok: false, message: "date is out of allowed bounds (>= 1990, <= now + 48h)" };
+    }
+    date = new Date(parsedMs).toISOString();
+  }
+
+  return {
+    ok: true,
+    collection: obj.collection,
+    tags,
+    filename: safeFilename,
+    contentType: mimeRes.contentType,
+    title,
+    date,
+  };
+}
 
 function normalizeAndValidateTags(
   raw: unknown,
@@ -403,6 +675,7 @@ function validateResealedSummary(
 export interface WebDeps {
   blobStore?: BlobStore;
   fetchFn?: typeof fetch;
+  toMarkdownFn?: ToMarkdownFn;
 }
 
 function getSetupToken(config: AppConfig): string | null {
@@ -440,6 +713,9 @@ export async function handleWebRequest(
     if (pathname === "/assets/crypto.js") {
       return assetResponse(CRYPTO_JS, "application/javascript; charset=utf-8");
     }
+    if (pathname === "/assets/anonymizer.js") {
+      return assetResponse(ANONYMIZER_JS, "application/javascript; charset=utf-8");
+    }
     if (pathname === "/assets/setup.js") {
       return assetResponse(SETUP_JS, "application/javascript; charset=utf-8");
     }
@@ -474,7 +750,9 @@ export async function handleWebRequest(
     pathname === "/api/auth/verify" ||
     pathname === "/items" ||
     pathname === "/api/items" ||
+    pathname === "/api/anonymizer-profile" ||
     pathname === "/api/import/eml" ||
+    pathname === "/api/import/document" ||
     pathname === "/api/agents-enabled" ||
     isBulkTagsPath ||
     isBulkDeletePath ||
@@ -814,7 +1092,7 @@ export async function handleWebRequest(
     return renderHtmlPage({
       title: "agent-gate — Approve Request",
       bodyHtml: APPROVE_PAGE_BODY,
-      scripts: ["/assets/crypto.js", "/assets/approve.js"],
+      scripts: ["/assets/crypto.js", "/assets/anonymizer.js", "/assets/approve.js"],
     });
   }
 
@@ -840,11 +1118,71 @@ export async function handleWebRequest(
       if (ctx.status === "gone") {
         return jsonErr("Access request has expired or was already resolved", traceId, 410);
       }
+
+      if (ctx.kind === "inbox_raw") {
+        const sealedRows = await doStub.getSealedInboxBodyRows(ctx.requestedIds);
+        const byId = new Map(sealedRows.map((r) => [r.id, r]));
+        const inboxKey = await importAesKey(config.inboxKeyBytes, ["decrypt"]);
+        const outItems = [];
+        for (const id of ctx.requestedIds) {
+          const row = byId.get(id);
+          if (!row) {
+            outItems.push({ id, deleted: true });
+            continue;
+          }
+          const envelope = JSON.parse(row.body_json) as SealedBodyEnvelope;
+          const contentJson = await openInboxBody(inboxKey, row.id, envelope);
+          const content = JSON.parse(contentJson) as ItemContent;
+          const kind: ItemKind = content.kind ?? row.metadata?.kind ?? "email";
+          const primary = resolvePrimaryMarkdown(content);
+          const hasText =
+            typeof primary.markdown === "string" && primary.markdown.length > 0;
+          const hasHtml =
+            typeof content.html === "string" && content.html.trim().length > 0;
+          outItems.push({
+            id: row.id,
+            deleted: false,
+            kind,
+            date: new Date(row.effective_date_ms).toISOString(),
+            tags: row.tags,
+            sender: resolveRawSender(
+              content.forwarded_from,
+              content.headers?.from ?? row.metadata?.from,
+            ),
+            subject: content.headers?.subject ?? row.metadata?.subject ?? "",
+            hasText,
+            hasHtml,
+            markdownStatus: primary.markdownStatus,
+            attachments: (content.attachments ?? []).map((att) => ({
+              index: att.index,
+              filename: att.filename,
+              content_type: att.content_type,
+              size: att.size,
+              markdown_status: att.markdown_status,
+            })),
+          });
+        }
+        return jsonOk({
+          kind: "inbox_raw",
+          agentId: ctx.agentId,
+          reason: ctx.reason,
+          createdAt: ctx.createdAt,
+          items: outItems,
+        });
+      }
+
+      const loaded = await loadAnonymizerProfile(doStub, config);
       return jsonOk({
+        kind: "vault",
         agentId: ctx.agentId,
         reason: ctx.reason,
         tags: ctx.tags,
+        since: ctx.since,
+        until: ctx.until,
+        raw: ctx.raw,
         createdAt: ctx.createdAt,
+        anonymizerProfile: loaded.profile,
+        autoSeededEmails: config.allowedSenders,
         items: ctx.items,
         next_before: ctx.next_before,
       });
@@ -873,10 +1211,560 @@ export async function handleWebRequest(
       if (rawObj.decision !== "approve" && rawObj.decision !== "deny") {
         return jsonErr("decision must be 'approve' or 'deny'", traceId, 400);
       }
-      const result = await doStub.submitDecision({
+
+      if (rawObj.decision === "deny") {
+        const result = await doStub.denyAccessRequest(requestId);
+        if (!result.ok) {
+          logEvent(config, {
+            traceId,
+            event: "access.decision",
+            outcome: "reject",
+            errorCode: result.errorCode,
+            requestId,
+            status: result.status,
+            ipTag,
+            durationMs: Date.now() - startedAt,
+          });
+          return jsonErr(result.message, traceId, result.status);
+        }
+        logEvent(config, {
+          traceId,
+          event: "access.decision",
+          outcome: "ok",
+          requestId,
+          itemCount: 0,
+          status: 200,
+          ipTag,
+          durationMs: Date.now() - startedAt,
+        });
+        return jsonOk(result);
+      }
+
+      const meta = await doStub.getPendingRequestMeta(requestId);
+      if (meta.status === "not_found") {
+        return jsonErr("Access request not found", traceId, 404);
+      }
+      if (meta.status === "gone") {
+        return jsonErr("Access request is no longer pending", traceId, 410);
+      }
+      if (meta.status === "disabled") {
+        return jsonErr("Agents are disabled", traceId, 403);
+      }
+
+      const encoder = new TextEncoder();
+
+      if (meta.kind === "vault") {
+        const rawMode = rawObj.releaseMode ?? "markdown";
+        if (rawMode !== "markdown" && rawMode !== "raw") {
+          return jsonErr("releaseMode must be 'markdown' or 'raw'", traceId, 400);
+        }
+        const releaseMode: ReleaseMode = rawMode;
+        if (releaseMode === "raw" && !meta.includeRaw) {
+          logEvent(config, {
+            traceId,
+            event: "access.decision",
+            outcome: "reject",
+            errorCode: "raw_not_requested",
+            requestId,
+            status: 400,
+            ipTag,
+            durationMs: Date.now() - startedAt,
+          });
+          return jsonErr(
+            "Raw release is not allowed for a Markdown-only request",
+            traceId,
+            400,
+          );
+        }
+
+        let extraTerms: string[] = [];
+        if (rawObj.extraTerms !== undefined) {
+          if (
+            !Array.isArray(rawObj.extraTerms) ||
+            rawObj.extraTerms.length > 20
+          ) {
+            return jsonErr("extraTerms must be an array of up to 20 strings", traceId, 400);
+          }
+          for (const t of rawObj.extraTerms) {
+            if (typeof t !== "string") {
+              return jsonErr("extraTerms entries must be strings", traceId, 400);
+            }
+            const trimmed = t.trim();
+            if (!trimmed) continue;
+            if (trimmed.length > 128 || /[\x00-\x1f\x7f]/.test(trimmed)) {
+              return jsonErr("Invalid extraTerms entry", traceId, 400);
+            }
+            extraTerms.push(trimmed);
+          }
+        }
+
+        const submitted = rawObj.items;
+        if (!Array.isArray(submitted) || submitted.length === 0) {
+          return jsonErr("Select at least one vault item to approve", traceId, 400);
+        }
+        if (submitted.length > LIMITS.MAX_RELEASE_ITEMS) {
+          return jsonErr(
+            `At most ${LIMITS.MAX_RELEASE_ITEMS} items may be approved per request`,
+            traceId,
+            400,
+          );
+        }
+
+        const parsedEntries: Array<{
+          id: string;
+          itemKey: string;
+          anonymize: boolean;
+        }> = [];
+        const seenIds = new Set<string>();
+        for (const entry of submitted) {
+          if (
+            !entry ||
+            typeof entry !== "object" ||
+            Array.isArray(entry)
+          ) {
+            return jsonErr("Each item must be an object", traceId, 400);
+          }
+          const e = entry as Record<string, unknown>;
+          if (
+            typeof e.id !== "string" ||
+            !e.id.trim() ||
+            typeof e.itemKey !== "string"
+          ) {
+            return jsonErr(
+              "Each item must include a valid id and base64url itemKey",
+              traceId,
+              400,
+            );
+          }
+          if (seenIds.has(e.id)) {
+            return jsonErr("Duplicate item IDs are not allowed", traceId, 400);
+          }
+          seenIds.add(e.id);
+          if (e.anonymize !== undefined && typeof e.anonymize !== "boolean") {
+            return jsonErr("anonymize must be a boolean", traceId, 400);
+          }
+          parsedEntries.push({
+            id: e.id,
+            itemKey: e.itemKey,
+            anonymize: e.anonymize !== false,
+          });
+        }
+
+        const sealedVaultRows = await doStub.getSealedVaultItems(
+          parsedEntries.map((e) => e.id),
+        );
+        const rowById = new Map(sealedVaultRows.map((r) => [r.id, r]));
+        const loadedProfile =
+          releaseMode === "markdown"
+            ? await loadAnonymizerProfile(doStub, config)
+            : null;
+
+        const commitItems: CommitReleaseItem[] = [];
+        let totalBytes = 0;
+        let redactionCount = 0;
+
+        for (const entry of parsedEntries) {
+          const row = rowById.get(entry.id);
+          if (!row) {
+            return jsonErr("Selected item does not exist in vault", traceId, 400);
+          }
+
+          let itemKeyRaw: Uint8Array | null = null;
+          try {
+            try {
+              itemKeyRaw = fromBase64Url(entry.itemKey);
+            } catch {
+              return jsonErr("itemKey is not valid base64url", traceId, 400);
+            }
+            if (itemKeyRaw.byteLength !== 32) {
+              return jsonErr("itemKey must be exactly 32 bytes", traceId, 400);
+            }
+
+            let content: ItemContent;
+            let effectiveForwardedDate: string | null = null;
+            try {
+              const aesKey = await importAesKey(itemKeyRaw, ["decrypt"]);
+              const bodyEnv = JSON.parse(row.body_json) as SealedBodyEnvelope;
+              const contentJson = await openVaultBody(aesKey, row.id, bodyEnv);
+              content = JSON.parse(contentJson) as ItemContent;
+              effectiveForwardedDate = content.forwarded_date ?? null;
+              if (row.summary_json !== null) {
+                try {
+                  const sumEnv = JSON.parse(
+                    row.summary_json,
+                  ) as SealedSummaryEnvelope;
+                  const sumJson = await openVaultSummary(aesKey, row.id, sumEnv);
+                  const sumObj = JSON.parse(sumJson) as ItemMetadata;
+                  if (sumObj && "forwarded_date" in sumObj) {
+                    effectiveForwardedDate = sumObj.forwarded_date ?? null;
+                  }
+                } catch {
+                  // Keep body forwarded_date if summary cannot be parsed.
+                }
+              }
+            } catch {
+              logEvent(config, {
+                traceId,
+                event: "access.decision",
+                outcome: "reject",
+                errorCode: "invalid_item_key",
+                requestId,
+                status: 400,
+                ipTag,
+                durationMs: Date.now() - startedAt,
+              });
+              return jsonErr(
+                "Submitted itemKey failed to decrypt vault item body",
+                traceId,
+                400,
+              );
+            }
+
+            const kind: ItemKind = content.kind ?? "email";
+            const rawSender = resolveRawSender(
+              content.forwarded_from,
+              content.headers?.from,
+            );
+            const primary = resolvePrimaryMarkdown(content);
+            const dateStr = effectiveForwardedDate ?? content.headers?.date;
+            const parsedDate = dateStr ? Date.parse(dateStr) : Number.NaN;
+            const effDateIso = Number.isFinite(parsedDate)
+              ? new Date(parsedDate).toISOString()
+              : new Date(row.created_at).toISOString();
+            const hasHtml =
+              typeof content.html === "string" && content.html.trim().length > 0;
+
+            const canonicalAtts: CanonicalAttachment[] = (
+              content.attachments ?? []
+            ).map((att) => {
+              const out: CanonicalAttachment = {
+                index: att.index,
+                filename: att.filename,
+                content_type: att.content_type,
+                size: att.size,
+              };
+              if (att.markdown_status !== undefined) {
+                out.markdown_status = att.markdown_status;
+              }
+              if (typeof att.markdown === "string") {
+                out.markdown = att.markdown;
+              } else {
+                out.markdown = null;
+              }
+              if (att.markdown_truncated) {
+                out.markdown_truncated = true;
+              }
+              return out;
+            });
+
+            let outSender = rawSender;
+            let outSubject = content.headers?.subject ?? "";
+            let outMarkdown = primary.markdown;
+            let outAtts = canonicalAtts;
+            let outHtml: string | null | undefined;
+            let outSpecs: DownloadableSpec[] = [];
+            let outKey: string | null = null;
+
+            if (releaseMode === "markdown") {
+              if (entry.anonymize && loadedProfile) {
+                const anon = anonymizeFullItem(
+                  {
+                    sender: rawSender,
+                    subject: outSubject,
+                    markdown: primary.markdown,
+                    attachments: canonicalAtts,
+                  },
+                  loadedProfile.effectiveProfile,
+                  extraTerms,
+                );
+                outSender = anon.sender;
+                outSubject = anon.subject;
+                outMarkdown = anon.markdown;
+                outAtts = anon.attachments;
+                redactionCount += anon.redactionCount;
+              }
+              // Immediately zero itemKeyRaw on Markdown-only vault approval (ADR-0007).
+              itemKeyRaw.fill(0);
+              itemKeyRaw = null;
+            } else {
+              outHtml = content.html ?? null;
+              outSpecs = (content.attachments ?? []).map((att) => ({
+                index: att.index,
+                filename: att.filename,
+                content_type: att.content_type,
+                size: att.size,
+                blob_key: att.blob_key,
+                iv: att.iv,
+              }));
+              outKey = entry.itemKey;
+            }
+
+            let itemBytes =
+              encoder.encode(outMarkdown ?? "").byteLength +
+              encoder.encode(outHtml ?? "").byteLength +
+              encoder.encode(outSubject).byteLength +
+              encoder.encode(outSender ?? "").byteLength;
+            for (const att of outAtts) {
+              itemBytes += encoder.encode(att.markdown ?? "").byteLength;
+            }
+            totalBytes += itemBytes;
+            if (totalBytes > LIMITS.MAX_RELEASE_TEXT_BYTES) {
+              return jsonErr(
+                "Approved release content exceeds the 4 MB limit",
+                traceId,
+                400,
+              );
+            }
+
+            const commitItem: CommitReleaseItem = {
+              id: row.id,
+              kind,
+              date: effDateIso,
+              ingested_at: new Date(row.created_at).toISOString(),
+              tags: row.tags,
+              sender: outSender,
+              subject: outSubject,
+              markdown: outMarkdown,
+              markdown_truncated: primary.markdownTruncated,
+              has_html: hasHtml,
+              attachments: outAtts,
+              downloadable_specs: outSpecs,
+              itemKeyB64Url: outKey,
+            };
+            if (primary.markdownStatus !== undefined) {
+              commitItem.markdown_status = primary.markdownStatus;
+            }
+            if (releaseMode === "raw") {
+              commitItem.html = outHtml;
+            }
+            commitItems.push(commitItem);
+          } finally {
+            itemKeyRaw?.fill(0);
+          }
+        }
+
+        const result = await doStub.commitRelease({
+          requestId,
+          kind: "vault",
+          releaseMode,
+          items: commitItems,
+        });
+        if (!result.ok) {
+          logEvent(config, {
+            traceId,
+            event: "access.decision",
+            outcome: "reject",
+            errorCode: result.errorCode,
+            requestId,
+            status: result.status,
+            ipTag,
+            durationMs: Date.now() - startedAt,
+          });
+          return jsonErr(result.message, traceId, result.status);
+        }
+        logEvent(config, {
+          traceId,
+          event: "access.decision",
+          outcome: "ok",
+          requestId,
+          itemCount: result.decision === "approved" ? result.itemCount : 0,
+          redactionCount,
+          status: 200,
+          ipTag,
+          durationMs: Date.now() - startedAt,
+        });
+        return jsonOk(result);
+      }
+
+      // meta.kind === "inbox_raw"
+      const allowedParams = (meta.requestParams ?? {
+        ids: [],
+      }) as InboxRawRequestParams;
+      const allowedIds = new Set(allowedParams.ids ?? []);
+      const submitted = rawObj.items;
+      if (!Array.isArray(submitted) || submitted.length === 0) {
+        return jsonErr("Select at least one inbox item and part to approve", traceId, 400);
+      }
+      if (submitted.length > LIMITS.INBOX_RAW_REQUEST_MAX_ITEMS) {
+        return jsonErr(
+          `At most ${LIMITS.INBOX_RAW_REQUEST_MAX_ITEMS} items may be approved per request`,
+          traceId,
+          400,
+        );
+      }
+
+      const selections: Array<{
+        id: string;
+        includeBody: boolean;
+        includeHtml: boolean;
+        attachmentIndices: number[];
+      }> = [];
+      const seenIds = new Set<string>();
+      for (const entry of submitted) {
+        if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+          return jsonErr("Each item must be an object", traceId, 400);
+        }
+        const e = entry as Record<string, unknown>;
+        if (typeof e.id !== "string" || !e.id.trim()) {
+          return jsonErr("Each item must include a valid id", traceId, 400);
+        }
+        if (seenIds.has(e.id)) {
+          return jsonErr("Duplicate item IDs are not allowed", traceId, 400);
+        }
+        if (!allowedIds.has(e.id)) {
+          return jsonErr(
+            "Submitted item ID was not part of this inbox_raw request",
+            traceId,
+            400,
+          );
+        }
+        seenIds.add(e.id);
+        const includeBody = e.includeBody === true;
+        const includeHtml = e.includeHtml === true;
+        if (e.includeBody !== undefined && typeof e.includeBody !== "boolean") {
+          return jsonErr("includeBody must be a boolean", traceId, 400);
+        }
+        if (e.includeHtml !== undefined && typeof e.includeHtml !== "boolean") {
+          return jsonErr("includeHtml must be a boolean", traceId, 400);
+        }
+        const attIndices: number[] = [];
+        const seenAtt = new Set<number>();
+        if (e.attachmentIndices !== undefined) {
+          if (!Array.isArray(e.attachmentIndices)) {
+            return jsonErr("attachmentIndices must be an array of integers", traceId, 400);
+          }
+          for (const idx of e.attachmentIndices) {
+            if (typeof idx !== "number" || !Number.isInteger(idx) || idx < 0) {
+              return jsonErr("attachmentIndices entries must be non-negative integers", traceId, 400);
+            }
+            if (!seenAtt.has(idx)) {
+              seenAtt.add(idx);
+              attIndices.push(idx);
+            }
+          }
+        }
+        if (!includeBody && !includeHtml && attIndices.length === 0) {
+          return jsonErr(
+            "Select at least one part (body, raw HTML, or attachment) per approved item",
+            traceId,
+            400,
+          );
+        }
+        selections.push({
+          id: e.id,
+          includeBody,
+          includeHtml,
+          attachmentIndices: attIndices,
+        });
+      }
+
+      const sealedInboxRows = await doStub.getSealedInboxBodyRows(
+        selections.map((s) => s.id),
+      );
+      const inboxById = new Map(sealedInboxRows.map((r) => [r.id, r]));
+      const inboxKey = await importAesKey(config.inboxKeyBytes, ["decrypt"]);
+      const commitItems: CommitReleaseItem[] = [];
+      let totalBytes = 0;
+
+      for (const sel of selections) {
+        const row = inboxById.get(sel.id);
+        if (!row) {
+          return jsonErr("Selected inbox item no longer exists", traceId, 400);
+        }
+        const envelope = JSON.parse(row.body_json) as SealedBodyEnvelope;
+        const contentJson = await openInboxBody(inboxKey, row.id, envelope);
+        const content = JSON.parse(contentJson) as ItemContent;
+        const kind: ItemKind = content.kind ?? row.metadata?.kind ?? "email";
+        const primary = resolvePrimaryMarkdown(content);
+        const hasHtml =
+          typeof content.html === "string" && content.html.trim().length > 0;
+
+        const attByIdx = new Map(
+          (content.attachments ?? []).map((att) => [att.index, att]),
+        );
+        const outAtts: CanonicalAttachment[] = [];
+        const outSpecs: DownloadableSpec[] = [];
+        for (const idx of sel.attachmentIndices) {
+          const att = attByIdx.get(idx);
+          if (!att) {
+            return jsonErr(
+              `Attachment index ${idx} does not exist on item ${row.id}`,
+              traceId,
+              400,
+            );
+          }
+          const ca: CanonicalAttachment = {
+            index: att.index,
+            filename: att.filename,
+            content_type: att.content_type,
+            size: att.size,
+          };
+          if (att.markdown_status !== undefined) {
+            ca.markdown_status = att.markdown_status;
+          }
+          outAtts.push(ca);
+          outSpecs.push({
+            index: att.index,
+            filename: att.filename,
+            content_type: att.content_type,
+            size: att.size,
+            blob_key: att.blob_key,
+            iv: att.iv,
+          });
+        }
+
+        const outMarkdown = sel.includeBody ? primary.markdown : undefined;
+        const outHtml = sel.includeHtml ? (content.html ?? null) : undefined;
+        const subject = content.headers?.subject ?? row.metadata?.subject ?? "";
+        const sender = resolveRawSender(
+          content.forwarded_from,
+          content.headers?.from ?? row.metadata?.from,
+        );
+
+        totalBytes +=
+          encoder.encode(outMarkdown ?? "").byteLength +
+          encoder.encode(outHtml ?? "").byteLength +
+          encoder.encode(subject).byteLength +
+          encoder.encode(sender ?? "").byteLength;
+        if (totalBytes > LIMITS.MAX_RELEASE_TEXT_BYTES) {
+          return jsonErr(
+            "Approved release content exceeds the 4 MB limit",
+            traceId,
+            400,
+          );
+        }
+
+        const item: CommitReleaseItem = {
+          id: row.id,
+          kind,
+          date: new Date(row.effective_date_ms).toISOString(),
+          ingested_at: new Date(row.created_at).toISOString(),
+          tags: row.tags,
+          sender,
+          subject,
+          has_html: hasHtml,
+          attachments: outAtts,
+          downloadable_specs: outSpecs,
+          itemKeyB64Url: null,
+        };
+        if (primary.markdownStatus !== undefined) {
+          item.markdown_status = primary.markdownStatus;
+        }
+        if (sel.includeBody) {
+          item.markdown = outMarkdown;
+          item.markdown_truncated = primary.markdownTruncated;
+        }
+        if (sel.includeHtml) {
+          item.html = outHtml;
+        }
+        commitItems.push(item);
+      }
+
+      const result = await doStub.commitRelease({
         requestId,
-        decision: rawObj.decision,
-        items: rawObj.items as Array<{ id: string; itemKey: string }> | undefined,
+        kind: "inbox_raw",
+        releaseMode: "raw",
+        items: commitItems,
       });
       if (!result.ok) {
         logEvent(config, {
@@ -910,7 +1798,7 @@ export async function handleWebRequest(
     });
   }
 
-  // GET /api/items/:id/inbox-body (inbox-only body preview; 404 on vault)
+  // GET /api/items/:id/inbox-body (inbox-only body preview; decrypted in stateless Worker)
   if (isInboxBodyPath) {
     const itemId = pathname.slice("/api/items/".length, -"/inbox-body".length);
     if (!itemId || itemId.includes("/")) return null;
@@ -924,10 +1812,12 @@ export async function handleWebRequest(
     if (!session.ok) {
       return jsonErr("Unauthorized", traceId, 401);
     }
-    const body = await doStub.getInboxItemBody(itemId);
-    if (!body) {
+    const rows = await doStub.getSealedInboxBodyRows([itemId]);
+    if (rows.length === 0) {
       return jsonErr("Inbox item not found", traceId, 404);
     }
+    const inboxKey = await importAesKey(config.inboxKeyBytes, ["decrypt"]);
+    const body = await buildDecryptedInboxPreview(rows[0], inboxKey);
     return jsonOk(body);
   }
 
@@ -963,7 +1853,7 @@ export async function handleWebRequest(
     return renderHtmlPage({
       title: "agent-gate — Items",
       bodyHtml: ITEMS_PAGE_BODY,
-      scripts: ["/assets/crypto.js", "/assets/items.js"],
+      scripts: ["/assets/crypto.js", "/assets/anonymizer.js", "/assets/items.js"],
     });
   }
 
@@ -1018,7 +1908,11 @@ export async function handleWebRequest(
     }
 
     const result = await doStub.listAllItems({ collection, tag, before, limit });
-    return jsonOk({ ...result, maxRawEmailBytes: config.maxRawEmailBytes });
+    return jsonOk({
+      ...result,
+      maxRawEmailBytes: config.maxRawEmailBytes,
+      maxDocumentUploadBytes: LIMITS.MAX_DOCUMENT_UPLOAD_BYTES,
+    });
   }
 
   // POST /api/items/bulk-tags (MUST match before /api/items/:id)
@@ -1457,6 +2351,9 @@ export async function handleWebRequest(
         });
       }
       const blobStore = deps?.blobStore ?? new R2BlobStore(env.BLOBS);
+      const toMarkdownFn =
+        deps?.toMarkdownFn ??
+        (env.AI ? createWorkersAiToMarkdown(env.AI) : undefined);
       let rawBytes: Uint8Array | null = bodyRes.bytes;
       importParams = {
         rawBytes,
@@ -1465,6 +2362,8 @@ export async function handleWebRequest(
         config,
         doStub,
         blobStore,
+        toMarkdownFn,
+        traceId,
       };
       rawBytes = null;
     }
@@ -1560,6 +2459,257 @@ export async function handleWebRequest(
       },
       201,
     );
+  }
+
+  // POST /api/import/document (authenticated standalone upload; metadata in X-Gate-Meta header)
+  if (pathname === "/api/import/document") {
+    if (request.method !== "POST") {
+      return new Response(null, {
+        status: 405,
+        headers: { Allow: "POST", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" },
+      });
+    }
+    const guard = checkMutatingOriginAndContentType(request, config, false);
+    if (!guard.ok) {
+      return jsonErr(guard.message, traceId, guard.status, { errorCode: guard.errorCode });
+    }
+    const rawCt = request.headers.get("Content-Type") ?? "";
+    const mediaType = rawCt.split(";")[0].trim().toLowerCase();
+    if (mediaType !== "application/octet-stream") {
+      return jsonErr("Content-Type must be application/octet-stream", traceId, 415, {
+        errorCode: "unsupported_media_type",
+      });
+    }
+    const session = await verifyBearerSession(request, config);
+    if (!session.ok) {
+      return jsonErr("Unauthorized", traceId, 401);
+    }
+    if (url.search !== "") {
+      return jsonErr("Query parameters are not allowed; send metadata in X-Gate-Meta", traceId, 400);
+    }
+    const metaRes = parseGateMetaHeader(request.headers.get("X-Gate-Meta"));
+    if (!metaRes.ok) {
+      return jsonErr(metaRes.message, traceId, 400, { errorCode: "invalid_meta" });
+    }
+
+    const bodyRes = await readRawBodyLimited(
+      request,
+      LIMITS.MAX_DOCUMENT_UPLOAD_BYTES,
+      {
+        oversizeCode: "oversize_document",
+        oversizeMessage: "Document exceeds 10 MB limit",
+        emptyMessage: "Empty document body",
+      },
+    );
+    if (!bodyRes.ok) {
+      logEvent(config, {
+        traceId,
+        event: "items.import_document",
+        outcome: "reject",
+        errorCode: bodyRes.errorCode,
+        collection: metaRes.collection,
+        tagCount: metaRes.tags.length,
+        status: bodyRes.status,
+        ipTag,
+        durationMs: Date.now() - startedAt,
+      });
+      return jsonErr(bodyRes.message, traceId, bodyRes.status, {
+        errorCode: bodyRes.errorCode,
+      });
+    }
+
+    const blobStore = deps?.blobStore ?? new R2BlobStore(env.BLOBS);
+    const toMarkdownFn =
+      deps?.toMarkdownFn ??
+      (env.AI ? createWorkersAiToMarkdown(env.AI) : undefined);
+
+    let result: Awaited<ReturnType<typeof importDocument>>;
+    try {
+      result = await importDocument({
+        rawBytes: bodyRes.bytes,
+        collection: metaRes.collection,
+        tags: metaRes.tags,
+        filename: metaRes.filename,
+        contentType: metaRes.contentType,
+        title: metaRes.title,
+        date: metaRes.date,
+        config,
+        doStub,
+        blobStore,
+        toMarkdownFn,
+        traceId,
+      });
+    } catch {
+      logEvent(config, {
+        traceId,
+        event: "items.import_document",
+        outcome: "reject",
+        errorCode: "internal_error",
+        collection: metaRes.collection,
+        tagCount: metaRes.tags.length,
+        status: 500,
+        ipTag,
+        durationMs: Date.now() - startedAt,
+      });
+      await sendThrottledErrorAlert(
+        config,
+        doStub,
+        { event: "items.import_document", errorCode: "internal_error" },
+        fetchFn,
+      );
+      return jsonErr("Internal server error", traceId, 500, {
+        errorCode: "internal_error",
+      });
+    }
+
+    if (!result.ok) {
+      logEvent(config, {
+        traceId,
+        event: "items.import_document",
+        outcome: "reject",
+        errorCode: result.errorCode,
+        collection: metaRes.collection,
+        tagCount: metaRes.tags.length,
+        ...result.sizes,
+        status: result.status,
+        ipTag,
+        durationMs: Date.now() - startedAt,
+      });
+      if (result.status >= 500) {
+        await sendThrottledErrorAlert(
+          config,
+          doStub,
+          { event: "items.import_document", errorCode: result.errorCode, sizes: result.sizes },
+          fetchFn,
+        );
+      }
+      return jsonErr(result.message, traceId, result.status, {
+        errorCode: result.errorCode,
+      });
+    }
+
+    if (result.status === "duplicate") {
+      logEvent(config, {
+        traceId,
+        event: "items.import_document",
+        outcome: "ok",
+        errorCode: "duplicate_message_id",
+        collection: metaRes.collection,
+        tagCount: metaRes.tags.length,
+        ...result.sizes,
+        status: 200,
+        ipTag,
+        durationMs: Date.now() - startedAt,
+      });
+      return jsonOk({ ok: true, status: "duplicate", collection: metaRes.collection }, 200);
+    }
+
+    logEvent(config, {
+      traceId,
+      event: "items.import_document",
+      outcome: "ok",
+      itemId: result.id,
+      collection: result.collection,
+      tagCount: result.tags.length,
+      attachmentCount: 1,
+      ...result.sizes,
+      status: 201,
+      ipTag,
+      durationMs: Date.now() - startedAt,
+    });
+    return jsonOk(
+      {
+        ok: true,
+        status: "imported",
+        id: result.id,
+        collection: result.collection,
+        tags: result.tags,
+        markdown_status: result.markdown_status,
+      },
+      201,
+    );
+  }
+
+  // GET / PUT /api/anonymizer-profile (stateless Worker seals/opens with INBOX_KEY)
+  if (pathname === "/api/anonymizer-profile") {
+    if (request.method === "GET") {
+      const session = await verifyBearerSession(request, config);
+      if (!session.ok) {
+        return jsonErr("Unauthorized", traceId, 401);
+      }
+      try {
+        const loaded = await loadAnonymizerProfile(doStub, config);
+        return jsonOk({
+          profile: loaded.profile,
+          configured: loaded.configured,
+          autoSeededEmails: config.allowedSenders,
+        });
+      } catch {
+        logEvent(config, {
+          traceId,
+          event: "http.error",
+          outcome: "reject",
+          errorCode: "corrupt_profile",
+          status: 500,
+          ipTag,
+          durationMs: Date.now() - startedAt,
+        });
+        return jsonErr("Stored anonymizer profile could not be decrypted", traceId, 500);
+      }
+    }
+
+    if (request.method === "PUT") {
+      const guard = checkMutatingOriginAndContentType(request, config, true);
+      if (!guard.ok) {
+        return jsonErr(guard.message, traceId, guard.status);
+      }
+      const session = await verifyBearerSession(request, config);
+      if (!session.ok) {
+        return jsonErr("Unauthorized", traceId, 401);
+      }
+      const bodyRes = await readJsonBodyLimited(request);
+      if (!bodyRes.ok) {
+        return jsonErr(bodyRes.message, traceId, bodyRes.status);
+      }
+      const validated = validateAnonymizerProfile(bodyRes.value);
+      if (!validated.ok) {
+        logEvent(config, {
+          traceId,
+          event: "anonymizer.update",
+          outcome: "reject",
+          errorCode: "invalid_profile",
+          status: 400,
+          ipTag,
+          durationMs: Date.now() - startedAt,
+        });
+        return jsonErr(validated.error, traceId, 400);
+      }
+      const key = await importAesKey(config.inboxKeyBytes, ["encrypt"]);
+      const envelope = await sealAnonymizerProfile(
+        key,
+        JSON.stringify(validated.profile),
+      );
+      await doStub.setAnonymizerProfileEnvelope(envelope);
+      logEvent(config, {
+        traceId,
+        event: "anonymizer.update",
+        outcome: "ok",
+        status: 200,
+        ipTag,
+        durationMs: Date.now() - startedAt,
+      });
+      return jsonOk({
+        ok: true,
+        profile: validated.profile,
+        configured: true,
+        autoSeededEmails: config.allowedSenders,
+      });
+    }
+
+    return new Response(null, {
+      status: 405,
+      headers: { Allow: "GET, PUT", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" },
+    });
   }
 
   // PUT /api/agents-enabled (Kill Switch)
