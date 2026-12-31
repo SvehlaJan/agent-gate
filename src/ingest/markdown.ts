@@ -442,11 +442,41 @@ export function htmlToMarkdown(rawHtml: string): string {
   const appendText = (chunk: string): void => {
     if (!chunk) return;
     if (skipRawTag !== null || hiddenSkipStack.length > 0) return;
-    let cur = getActiveBuf();
-    if (blockquoteDepth > 0 && cur.endsWith("\n")) {
-      cur += "> ".repeat(blockquoteDepth);
+    if (tableStack.length === 0 && blockquoteDepth > 0) {
+      const prefix = "> ".repeat(blockquoteDepth);
+      const parts = chunk.split("\n");
+      let cur = getActiveBuf();
+      for (let p = 0; p < parts.length; p++) {
+        if (p > 0) cur += "\n";
+        const seg = parts[p];
+        if (seg.length > 0) {
+          if (cur.length === 0 || cur.endsWith("\n")) cur += prefix;
+          cur += seg;
+        }
+      }
+      setActiveBuf(cur);
+      return;
     }
-    setActiveBuf(cur + chunk);
+    setActiveBuf(getActiveBuf() + chunk);
+  };
+
+  const appendHtmlText = (rawChunk: string): void => {
+    if (!rawChunk) return;
+    if (skipRawTag !== null || hiddenSkipStack.length > 0) return;
+    if (inPre) {
+      appendText(decodeHtmlEntitiesExpanded(rawChunk));
+      return;
+    }
+    let text = decodeHtmlEntitiesExpanded(rawChunk).replace(/\s+/g, " ");
+    const cur = getActiveBuf();
+    if (
+      (cur.length === 0 || cur.endsWith("\n") || cur.endsWith(" ")) &&
+      text.startsWith(" ")
+    ) {
+      text = text.slice(1);
+    }
+    if (text.length === 0) return;
+    appendText(text);
   };
 
   const appendNewline = (count: number): void => {
@@ -478,17 +508,12 @@ export function htmlToMarkdown(rawHtml: string): string {
   while (i < len) {
     const lt = html.indexOf("<", i);
     if (lt === -1) {
-      const tail = html.slice(i);
-      appendText(
-        inPre ? decodeHtmlEntitiesExpanded(tail) : decodeHtmlEntitiesExpanded(tail).replace(/\s+/g, " "),
-      );
+      appendHtmlText(html.slice(i));
       break;
     }
 
     if (lt > i) {
-      const textChunk = html.slice(i, lt);
-      const decoded = decodeHtmlEntitiesExpanded(textChunk);
-      appendText(inPre ? decoded : decoded.replace(/\s+/g, " "));
+      appendHtmlText(html.slice(i, lt));
     }
 
     // HTML / MSO comments
@@ -662,8 +687,26 @@ export function htmlToMarkdown(rawHtml: string): string {
         if (lk.targetIsTable === (tableStack.length > 0)) {
           const buf = getActiveBuf();
           if (lk.startOffset <= buf.length) {
-            const label = buf.slice(lk.startOffset);
-            const replaced = formatLink(label, lk.href);
+            const rawLabel = buf.slice(lk.startOffset);
+            if (
+              tableStack.length === 0 &&
+              blockquoteDepth > 0 &&
+              (lk.startOffset === 0 || buf[lk.startOffset - 1] === "\n")
+            ) {
+              const bqPrefix = "> ".repeat(blockquoteDepth);
+              if (rawLabel.startsWith(bqPrefix)) {
+                const cleanRawLabel = rawLabel
+                  .slice(bqPrefix.length)
+                  .replace(/\n(?:> )+/g, " ");
+                const replaced = formatLink(cleanRawLabel, lk.href);
+                setActiveBuf(
+                  buf.slice(0, lk.startOffset) +
+                    (replaced.length > 0 ? bqPrefix + replaced : ""),
+                );
+                continue;
+              }
+            }
+            const replaced = formatLink(rawLabel, lk.href);
             setActiveBuf(buf.slice(0, lk.startOffset) + replaced);
           }
         }
@@ -777,6 +820,227 @@ function normalizePlainText(raw: string | null | undefined): string | null {
   return norm.length > 0 ? norm : null;
 }
 
+const FORWARD_MARKER_SCAN_CHARS = 2048;
+const MAX_FORWARD_HEADER_LINES = 20;
+const FULL_LINE_FORWARD_MARKER_RE =
+  /^[-_=*\s]*(?:begin\s+forwarded\s+message|forwarded\s+message|original\s+message|začátek\s+přepos[ií]?lané\s+zprávy|přeposlaná\s+zpráva|původní\s+zpráva)[-_=*:\s]*$/i;
+const FORWARD_HEADER_KEY_RE =
+  /^(?:from|od|odesílatel|date|sent|datum|odesláno|subject|předmět|to|komu|pro|příjemce|cc|kopie|bcc|skrytá\s+kopie|reply-to|odpovědět)\s*:/i;
+
+function stripLeadingQuotes(line: string): { depth: number; rest: string } {
+  let pos = 0;
+  let depth = 0;
+  const len = line.length;
+  while (pos < len) {
+    let tmp = pos;
+    while (tmp < len && (line[tmp] === " " || line[tmp] === "\t")) tmp++;
+    if (line[tmp] === ">") {
+      depth++;
+      pos = tmp + 1;
+      if (pos < len && line[pos] === " ") pos++;
+    } else {
+      break;
+    }
+  }
+  return { depth, rest: line.slice(pos) };
+}
+
+function stripUpToNQuotes(line: string, count: number): string {
+  let pos = 0;
+  let stripped = 0;
+  const len = line.length;
+  while (pos < len && stripped < count) {
+    let tmp = pos;
+    while (tmp < len && (line[tmp] === " " || line[tmp] === "\t")) tmp++;
+    if (line[tmp] === ">") {
+      stripped++;
+      pos = tmp + 1;
+      if (pos < len && line[pos] === " ") pos++;
+    } else {
+      break;
+    }
+  }
+  return line.slice(pos);
+}
+
+function isForwardHeaderLine(line: string): boolean {
+  const rest = stripLeadingQuotes(line).rest.trim();
+  const cleaned = rest.replace(/^[*_\s]+/, "").replace(/[*_\s]+(?=:)/, "");
+  return FORWARD_HEADER_KEY_RE.test(cleaned);
+}
+
+function classifyHeaderTableRow(line: string): "sep" | "header" | "other" {
+  const rest = stripLeadingQuotes(line).rest.trim();
+  if (!rest.startsWith("|") || !rest.endsWith("|")) return "other";
+  const cells = rest.slice(1, -1).split("|");
+  if (cells.length !== 2) return "other";
+  if (
+    /^\s*:?-{3,}:?\s*$/.test(cells[0]) &&
+    /^\s*:?-{3,}:?\s*$/.test(cells[1])
+  ) {
+    return "sep";
+  }
+  const key = cells[0].trim().replace(/^[*_\s]+/, "").replace(/[*_\s]+$/, "");
+  if (FORWARD_HEADER_KEY_RE.test(key)) return "header";
+  return "other";
+}
+
+function trimBlankQuoteLines(lines: string[]): string[] {
+  let start = 0;
+  let end = lines.length;
+  while (start < end && stripLeadingQuotes(lines[start]).rest.trim() === "") {
+    start++;
+  }
+  while (end > start && stripLeadingQuotes(lines[end - 1]).rest.trim() === "") {
+    end--;
+  }
+  return lines.slice(start, end);
+}
+
+function normalizeSectionLines(lines: string[]): string {
+  return lines
+    .map((line) => line.replace(/[ \t]+$/, ""))
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .replace(/^\n+|\n+$/g, "");
+}
+
+/**
+ * Strips the outermost inline forwarding header block (EN/CZ markers & headers,
+ * including Thunderbird's 2-column header table) and unwraps uniform forward
+ * quoting and leading indentation while preserving any owner note above it.
+ */
+export function stripForwardWrapper(md: string): string {
+  if (!md) return "";
+  const lines = md.replace(/\r\n?/g, "\n").split("\n");
+  let charsSeen = 0;
+
+  for (let i = 0; i < lines.length && charsSeen <= FORWARD_MARKER_SCAN_CHARS; i++) {
+    charsSeen += lines[i].length + 1;
+    const candidate = stripLeadingQuotes(lines[i])
+      .rest.trim()
+      .replace(/^[*_]+|[*_]+$/g, "")
+      .trim();
+    if (!candidate || !FULL_LINE_FORWARD_MARKER_RE.test(candidate)) continue;
+
+    const limit = Math.min(lines.length, i + 1 + MAX_FORWARD_HEADER_LINES);
+    let j = i + 1;
+    while (j < limit && stripLeadingQuotes(lines[j]).rest.trim() === "") {
+      j++;
+    }
+
+    let headerCount = 0;
+    let lastHeaderIdx = i;
+
+    if (j < limit && classifyHeaderTableRow(lines[j]) === "header") {
+      while (j < limit) {
+        const cls = classifyHeaderTableRow(lines[j]);
+        if (cls === "header") {
+          headerCount++;
+          lastHeaderIdx = j;
+          j++;
+        } else if (cls === "sep") {
+          lastHeaderIdx = j;
+          j++;
+        } else {
+          break;
+        }
+      }
+    } else {
+      let prevWasHeader = false;
+      let prevUnquoted = "";
+      while (j < limit) {
+        const unquoted = stripLeadingQuotes(lines[j]).rest;
+        if (isForwardHeaderLine(lines[j])) {
+          headerCount++;
+          lastHeaderIdx = j;
+          prevWasHeader = true;
+          prevUnquoted = unquoted;
+          j++;
+        } else if (
+          prevWasHeader &&
+          /^[ \t]+\S/.test(unquoted) &&
+          /[,;]\s*$/.test(prevUnquoted)
+        ) {
+          lastHeaderIdx = j;
+          prevUnquoted = unquoted;
+          j++;
+        } else if (
+          headerCount > 0 &&
+          unquoted.trim() === "" &&
+          j + 1 < limit &&
+          isForwardHeaderLine(lines[j + 1])
+        ) {
+          prevWasHeader = false;
+          j++;
+        } else {
+          break;
+        }
+      }
+    }
+
+    if (headerCount < 1) continue;
+
+    const prefixLines = trimBlankQuoteLines(lines.slice(0, i));
+    let bodyLines = trimBlankQuoteLines(lines.slice(lastHeaderIdx + 1));
+
+    let minQuoteDepth = Number.POSITIVE_INFINITY;
+    for (let k = 0; k < bodyLines.length; k++) {
+      const q = stripLeadingQuotes(bodyLines[k]);
+      if (q.rest.trim().length > 0 && q.depth < minQuoteDepth) {
+        minQuoteDepth = q.depth;
+      }
+    }
+    if (Number.isFinite(minQuoteDepth) && minQuoteDepth > 0) {
+      bodyLines = bodyLines.map((line) => stripUpToNQuotes(line, minQuoteDepth));
+    }
+
+    let allStartSpace = true;
+    let allStartTab = true;
+    let hasNonEmpty = false;
+    let minSpaces = Number.POSITIVE_INFINITY;
+    let minTabs = Number.POSITIVE_INFINITY;
+
+    for (let k = 0; k < bodyLines.length; k++) {
+      const line = bodyLines[k];
+      if (line.trim().length === 0) continue;
+      hasNonEmpty = true;
+      if (line.startsWith(" ")) {
+        let s = 0;
+        while (s < line.length && line[s] === " ") s++;
+        if (s < minSpaces) minSpaces = s;
+        allStartTab = false;
+      } else if (line.startsWith("\t")) {
+        let t = 0;
+        while (t < line.length && line[t] === "\t") t++;
+        if (t < minTabs) minTabs = t;
+        allStartSpace = false;
+      } else {
+        allStartSpace = false;
+        allStartTab = false;
+        break;
+      }
+    }
+
+    if (hasNonEmpty && allStartSpace && Number.isFinite(minSpaces) && minSpaces > 0) {
+      bodyLines = bodyLines.map((line) =>
+        line.trim().length === 0 ? "" : line.slice(minSpaces),
+      );
+    } else if (hasNonEmpty && allStartTab && Number.isFinite(minTabs) && minTabs > 0) {
+      bodyLines = bodyLines.map((line) =>
+        line.trim().length === 0 ? "" : line.slice(minTabs),
+      );
+    }
+
+    const prefix = normalizeSectionLines(prefixLines).trim();
+    const body = normalizeSectionLines(bodyLines);
+    if (prefix && body) return `${prefix}\n\n${body}`;
+    return prefix || body;
+  }
+
+  return md;
+}
+
 export function selectEmailBodyMarkdown(
   text: string | null | undefined,
   html: string | null | undefined,
@@ -784,14 +1048,16 @@ export function selectEmailBodyMarkdown(
   const normText = normalizePlainText(text);
   const hasHtml = typeof html === "string" && html.trim().length > 0;
 
+  let chosen: string | null = normText;
   if (
     hasHtml &&
     (!normText || normText.length < 200 || hasRichHtmlStructure(html!))
   ) {
     const md = htmlToMarkdown(html!);
-    if (md.length > 0) return md;
+    if (md.length > 0) chosen = md;
   }
-  return normText;
+  if (chosen === null) return null;
+  return stripForwardWrapper(chosen);
 }
 
 /**
