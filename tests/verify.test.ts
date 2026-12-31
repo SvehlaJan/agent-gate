@@ -280,6 +280,7 @@ describe("verifyHeaders — accept cases", () => {
     const res = verifyHeaders(encoder.encode(raw), DEFAULT_OPTS);
     expect(res).toEqual({
       ok: true,
+      mode: "direct",
       from: "owner@proton.me",
       to: "inbox+tax@example.com",
       messageId: "<msg-001@proton.me>",
@@ -298,6 +299,7 @@ describe("verifyHeaders — accept cases", () => {
     const res = verifyHeaders(encoder.encode(raw), DEFAULT_OPTS);
     expect(res).toEqual({
       ok: true,
+      mode: "direct",
       from: "owner@proton.me",
       to: "inbox+tax@example.com",
       messageId: "<msg-001@proton.me>",
@@ -329,6 +331,7 @@ describe("verifyHeaders — accept cases", () => {
     });
     expect(res).toEqual({
       ok: true,
+      mode: "direct",
       from: "owner@proton.me",
       to: "inbox+tax@example.com",
       messageId: "<msg-001@proton.me>",
@@ -819,5 +822,270 @@ describe("verifyHeaders — reject syntax, From, To (DKIM replay), Message-ID", 
         DEFAULT_OPTS,
       ),
     ).toEqual({ ok: false, errorCode: "invalid_message_id" });
+  });
+});
+
+describe("verifyHeaders — Proton auto-forward (inbox only)", () => {
+  const OWNER = "owner@proton.me";
+  const ENVELOPE_TO = "inbox+linkedin+jobs@example.com";
+  const ENVELOPE_FROM =
+    "owner=proton.me+inbox+linkedin+jobs=example.com@forward.protonmail.ch";
+
+  function buildProtonForwardHeaders(
+    overrides: {
+      envelopeFrom?: string;
+      arcAuthResults?: string | null;
+      authResults?: string | null;
+      prefixBeforeAr?: string[];
+      extraAfterAr?: string[];
+      xPmForwardedFrom?: string[];
+      from?: string[];
+      to?: string[];
+      messageId?: string[];
+    } = {},
+  ): string {
+    const mailFrom = overrides.envelopeFrom ?? ENVELOPE_FROM;
+    const defaultSpf = `spf=pass (mx.cloudflare.net: domain of mail-43164.protonmail.ch designates 185.70.43.164 as permitted sender) smtp.helo=mail-43164.protonmail.ch; spf=pass (mx.cloudflare.net: domain of ${mailFrom} designates 185.70.43.164 as permitted sender) smtp.mailfrom="${mailFrom}"; arc=fail smtp.remote-ip=185.70.43.164; dmarc=fail header.from=vendor.example`;
+    return buildCloudflareHeaders({
+      arcAuthResults:
+        overrides.arcAuthResults === undefined
+          ? `i=2; mx.cloudflare.net; ${defaultSpf}`
+          : overrides.arcAuthResults,
+      authResults:
+        overrides.authResults === undefined
+          ? `mx.cloudflare.net; ${defaultSpf}`
+          : overrides.authResults,
+      prefixBeforeAr: overrides.prefixBeforeAr,
+      extraAfterAr: [
+        ...(overrides.xPmForwardedFrom ?? [`X-Pm-Forwarded-From: ${OWNER}`]),
+        "ARC-Seal: i=1; a=rsa-sha256; d=forward.protonmail.ch; s=proton1; cv=none",
+        "ARC-Authentication-Results: i=1; mail.protonmail.ch; dmarc=pass header.from=vendor.example",
+        ...(overrides.extraAfterAr ?? []),
+      ],
+      from: overrides.from ?? ["From: Job Alerts <jobalerts@vendor.example>"],
+      to: overrides.to ?? [`To: Owner <${OWNER}>`],
+      messageId: overrides.messageId ?? ["Message-ID: <job-001@vendor.example>"],
+    });
+  }
+
+  it("accepts realistic Cloudflare auto-forward headers (i=2, dual spf= clauses, dmarc=fail, arc=fail)", () => {
+    const raw = buildProtonForwardHeaders();
+    const res = verifyHeaders(encoder.encode(raw), {
+      envelopeFrom: ENVELOPE_FROM,
+      envelopeTo: ENVELOPE_TO,
+      allowedSenders: [OWNER],
+    });
+    expect(res).toEqual({
+      ok: true,
+      mode: "proton_auto_forward",
+      from: "jobalerts@vendor.example",
+      to: ENVELOPE_TO,
+      messageId: "<job-001@vendor.example>",
+      forwardedBy: OWNER,
+    });
+  });
+
+  it("accepts when a lower injected X-Pm-Forwarded-From header exists (checks first only)", () => {
+    const raw = buildProtonForwardHeaders({
+      xPmForwardedFrom: [
+        `X-Pm-Forwarded-From: ${OWNER}`,
+        "X-Pm-Forwarded-From: evil@attacker.example",
+      ],
+    });
+    const res = verifyHeaders(encoder.encode(raw), {
+      envelopeFrom: ENVELOPE_FROM,
+      envelopeTo: ENVELOPE_TO,
+      allowedSenders: [OWNER],
+    });
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.mode).toBe("proton_auto_forward");
+    expect(res.forwardedBy).toBe(OWNER);
+  });
+
+  it("accepts case-insensitive envelopeFrom, envelopeTo, smtp.mailfrom, and X-Pm-Forwarded-From", () => {
+    const raw = buildProtonForwardHeaders({
+      envelopeFrom: ENVELOPE_FROM.toUpperCase(),
+      xPmForwardedFrom: ["X-Pm-Forwarded-From: OWNER@PROTON.ME"],
+    });
+    const res = verifyHeaders(encoder.encode(raw), {
+      envelopeFrom: ENVELOPE_FROM.toUpperCase(),
+      envelopeTo: ENVELOPE_TO.toUpperCase(),
+      allowedSenders: ["Owner@Proton.ME"],
+    });
+    expect(res).toEqual({
+      ok: true,
+      mode: "proton_auto_forward",
+      from: "jobalerts@vendor.example",
+      to: ENVELOPE_TO,
+      messageId: "<job-001@vendor.example>",
+      forwardedBy: OWNER,
+    });
+  });
+
+  it("accepts self-sent email auto-forwarded via Proton", () => {
+    const envTo = "inbox+test@example.com";
+    const envFrom = "owner=proton.me+inbox+test=example.com@forward.protonmail.ch";
+    const raw = buildProtonForwardHeaders({
+      envelopeFrom: envFrom,
+      from: [`From: ${OWNER}`],
+      to: [`To: ${OWNER}`],
+    });
+    const res = verifyHeaders(encoder.encode(raw), {
+      envelopeFrom: envFrom,
+      envelopeTo: envTo,
+      allowedSenders: [OWNER],
+    });
+    expect(res).toEqual({
+      ok: true,
+      mode: "proton_auto_forward",
+      from: OWNER,
+      to: envTo,
+      messageId: "<job-001@vendor.example>",
+      forwardedBy: OWNER,
+    });
+  });
+
+  it("rejects vault and invalid/unknown collections with auto_forward_inbox_only", () => {
+    for (const target of [
+      "vault@example.com",
+      "vault+tax@example.com",
+      "other@example.com",
+      "inbox+bad_tag@example.com",
+    ]) {
+      const [local, domain] = target.split("@");
+      const envFrom = `owner=proton.me+${local}=${domain}@forward.protonmail.ch`;
+      const raw = buildProtonForwardHeaders({ envelopeFrom: envFrom });
+      const res = verifyHeaders(encoder.encode(raw), {
+        envelopeFrom: envFrom,
+        envelopeTo: target,
+        allowedSenders: [OWNER],
+      });
+      expect(res).toEqual({ ok: false, errorCode: "auto_forward_inbox_only" });
+    }
+  });
+
+  it("rejects mismatched owner or mismatched target in envelopeFrom", () => {
+    for (const badFrom of [
+      "other=proton.me+inbox+linkedin+jobs=example.com@forward.protonmail.ch",
+      "owner=proton.me+inbox+other=example.com@forward.protonmail.ch",
+    ]) {
+      const raw = buildProtonForwardHeaders({ envelopeFrom: badFrom });
+      const res = verifyHeaders(encoder.encode(raw), {
+        envelopeFrom: badFrom,
+        envelopeTo: ENVELOPE_TO,
+        allowedSenders: [OWNER],
+      });
+      expect(res).toEqual({ ok: false, errorCode: "auto_forward_envelope_mismatch" });
+    }
+  });
+
+  it("rejects spf=fail, spf=softfail, and spf=none on smtp.mailfrom even when smtp.helo passes", () => {
+    for (const verdict of ["fail", "softfail", "none"]) {
+      const badClause = `spf=pass smtp.helo=mail.protonmail.ch; spf=${verdict} smtp.mailfrom="${ENVELOPE_FROM}"`;
+      const rawAr = buildProtonForwardHeaders({
+        authResults: `mx.cloudflare.net; ${badClause}`,
+      });
+      expect(
+        verifyHeaders(encoder.encode(rawAr), {
+          envelopeFrom: ENVELOPE_FROM,
+          envelopeTo: ENVELOPE_TO,
+          allowedSenders: [OWNER],
+        }),
+      ).toEqual({ ok: false, errorCode: "spf_not_pass" });
+
+      const rawArc = buildProtonForwardHeaders({
+        arcAuthResults: `i=2; mx.cloudflare.net; ${badClause}`,
+      });
+      expect(
+        verifyHeaders(encoder.encode(rawArc), {
+          envelopeFrom: ENVELOPE_FROM,
+          envelopeTo: ENVELOPE_TO,
+          allowedSenders: [OWNER],
+        }),
+      ).toEqual({ ok: false, errorCode: "spf_not_pass" });
+    }
+  });
+
+  it("rejects missing or multiple smtp.mailfrom SPF clauses", () => {
+    const onlyHelo = buildProtonForwardHeaders({
+      authResults: "mx.cloudflare.net; spf=pass smtp.helo=mail.protonmail.ch",
+    });
+    expect(
+      verifyHeaders(encoder.encode(onlyHelo), {
+        envelopeFrom: ENVELOPE_FROM,
+        envelopeTo: ENVELOPE_TO,
+        allowedSenders: [OWNER],
+      }),
+    ).toEqual({ ok: false, errorCode: "spf_missing" });
+
+    const twoMailFrom = buildProtonForwardHeaders({
+      authResults: `mx.cloudflare.net; spf=pass smtp.mailfrom="${ENVELOPE_FROM}"; spf=pass smtp.mailfrom="${ENVELOPE_FROM}"`,
+    });
+    expect(
+      verifyHeaders(encoder.encode(twoMailFrom), {
+        envelopeFrom: ENVELOPE_FROM,
+        envelopeTo: ENVELOPE_TO,
+        allowedSenders: [OWNER],
+      }),
+    ).toEqual({ ok: false, errorCode: "spf_multiple" });
+  });
+
+  it("rejects smtp.mailfrom mismatching envelopeFrom in AR or ARC", () => {
+    const other =
+      "owner=proton.me+inbox+other=example.com@forward.protonmail.ch";
+    const mismatchAr = buildProtonForwardHeaders({
+      authResults: `mx.cloudflare.net; spf=pass smtp.mailfrom="${other}"`,
+    });
+    expect(
+      verifyHeaders(encoder.encode(mismatchAr), {
+        envelopeFrom: ENVELOPE_FROM,
+        envelopeTo: ENVELOPE_TO,
+        allowedSenders: [OWNER],
+      }),
+    ).toEqual({ ok: false, errorCode: "spf_mailfrom_mismatch" });
+
+    const mismatchArc = buildProtonForwardHeaders({
+      arcAuthResults: `i=2; mx.cloudflare.net; spf=pass smtp.mailfrom="${other}"`,
+    });
+    expect(
+      verifyHeaders(encoder.encode(mismatchArc), {
+        envelopeFrom: ENVELOPE_FROM,
+        envelopeTo: ENVELOPE_TO,
+        allowedSenders: [OWNER],
+      }),
+    ).toEqual({ ok: false, errorCode: "spf_mailfrom_mismatch" });
+  });
+
+  it("rejects missing or mismatched X-Pm-Forwarded-From", () => {
+    for (const xPmForwardedFrom of [
+      [],
+      ["X-Pm-Forwarded-From: evil@attacker.example"],
+      [`X-Pm-Forwarded-From: Group: ${OWNER};`],
+    ]) {
+      const raw = buildProtonForwardHeaders({ xPmForwardedFrom });
+      expect(
+        verifyHeaders(encoder.encode(raw), {
+          envelopeFrom: ENVELOPE_FROM,
+          envelopeTo: ENVELOPE_TO,
+          allowedSenders: [OWNER],
+        }),
+      ).toEqual({ ok: false, errorCode: "forwarded_from_mismatch" });
+    }
+  });
+
+  it("still enforces header-position anchor before AR", () => {
+    const raw = buildProtonForwardHeaders({
+      prefixBeforeAr: ["X-Injected: spoof"],
+    });
+    const res = verifyHeaders(encoder.encode(raw), {
+      envelopeFrom: ENVELOPE_FROM,
+      envelopeTo: ENVELOPE_TO,
+      allowedSenders: [OWNER],
+    });
+    expect(res.ok).toBe(false);
+    if (res.ok) return;
+    expect(res.errorCode).toBe("non_trace_before_ar");
+    expect(res.headerNames).toContain("x-injected");
   });
 });

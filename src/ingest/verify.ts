@@ -1,6 +1,7 @@
 import { addressParser } from "postal-mime";
 import { LIMITS } from "../config";
 import { sanitizeHeaderNames } from "../log";
+import { routeRecipient } from "./route";
 
 export type ReadHeaderBlockErrorCode =
   | "leading_blank_line"
@@ -31,6 +32,13 @@ export type VerifyErrorCode =
   | "dmarc_multiple"
   | "dmarc_not_pass"
   | "dmarc_domain_mismatch"
+  | "auto_forward_inbox_only"
+  | "auto_forward_envelope_mismatch"
+  | "spf_missing"
+  | "spf_multiple"
+  | "spf_not_pass"
+  | "spf_mailfrom_mismatch"
+  | "forwarded_from_mismatch"
   | "missing_from"
   | "duplicate_from"
   | "invalid_from"
@@ -44,7 +52,14 @@ export type VerifyErrorCode =
   | "invalid_message_id";
 
 export type VerifyHeadersResult =
-  | { ok: true; from: string; to: string; messageId: string }
+  | {
+      ok: true;
+      mode: "direct" | "proton_auto_forward";
+      from: string;
+      to: string;
+      messageId: string;
+      forwardedBy?: string;
+    }
   | { ok: false; errorCode: VerifyErrorCode; headerNames?: string[] };
 
 interface HeaderField {
@@ -60,6 +75,7 @@ const CR = 0x0d;
 const LF = 0x0a;
 
 const AUTHSERV_ID = "mx.cloudflare.net";
+const PROTON_FORWARD_DOMAIN = "forward.protonmail.ch";
 
 /**
  * Only RFC 5322 trace headers plus Cloudflare's ARC/SPF trace fields may precede
@@ -391,10 +407,51 @@ function isValidArcInstance(tokens: AuthToken[]): boolean {
   return Number.isSafeInteger(Number(valTok.value));
 }
 
-function validateAuthHeader(
+function isProtonForwardEnvelope(envelopeFrom: string): boolean {
+  return envelopeFrom.trim().toLowerCase().endsWith(`@${PROTON_FORWARD_DOMAIN}`);
+}
+
+function buildProtonForwardEnvelope(
+  owner: string,
+  envelopeTo: string,
+): string | null {
+  const ownerParts = owner.trim().toLowerCase().split("@");
+  const toParts = envelopeTo.trim().toLowerCase().split("@");
+  if (
+    ownerParts.length !== 2 ||
+    !ownerParts[0] ||
+    !ownerParts[1] ||
+    toParts.length !== 2 ||
+    !toParts[0] ||
+    !toParts[1]
+  ) {
+    return null;
+  }
+  return `${ownerParts[0]}=${ownerParts[1]}+${toParts[0]}=${toParts[1]}@${PROTON_FORWARD_DOMAIN}`;
+}
+
+function findMatchingProtonForwardOwner(
+  envelopeFrom: string,
+  envelopeTo: string,
+  allowedSenders: string[],
+): string | null {
+  const normalizedFrom = envelopeFrom.trim().toLowerCase();
+  for (const rawOwner of allowedSenders) {
+    const owner = rawOwner.trim().toLowerCase();
+    const expected = buildProtonForwardEnvelope(owner, envelopeTo);
+    if (expected && normalizedFrom === expected) {
+      return owner;
+    }
+  }
+  return null;
+}
+
+function parseAuthHeaderClauses(
   value: string,
   kind: "ar" | "arc",
-): { ok: true; dmarcHeaderFromDomain: string } | { ok: false; errorCode: VerifyErrorCode } {
+):
+  | { ok: true; clauses: string[]; startIdx: number; syntaxError: VerifyErrorCode }
+  | { ok: false; errorCode: VerifyErrorCode } {
   const syntaxError: VerifyErrorCode =
     kind === "ar" ? "invalid_ar_syntax" : "invalid_arc_syntax";
 
@@ -423,8 +480,19 @@ function validateAuthHeader(
     return { ok: false, errorCode: "untrusted_authserv_id" };
   }
 
+  return { ok: true, clauses, startIdx: idx, syntaxError };
+}
+
+function validateDmarcAuthHeader(
+  value: string,
+  kind: "ar" | "arc",
+): { ok: true; dmarcHeaderFromDomain: string } | { ok: false; errorCode: VerifyErrorCode } {
+  const parsed = parseAuthHeaderClauses(value, kind);
+  if (!parsed.ok) return parsed;
+  const { clauses, startIdx, syntaxError } = parsed;
+
   let dmarcTokens: AuthToken[] | null = null;
-  for (let i = idx; i < clauses.length; i++) {
+  for (let i = startIdx; i < clauses.length; i++) {
     const tokens = tokenizeAuthClause(clauses[i]);
     if (!tokens) return { ok: false, errorCode: syntaxError };
     if (tokens.length === 0) return { ok: false, errorCode: syntaxError };
@@ -489,6 +557,78 @@ function validateAuthHeader(
   return { ok: true, dmarcHeaderFromDomain: headerFromDomain };
 }
 
+function validateSpfMailFromAuthHeader(
+  value: string,
+  kind: "ar" | "arc",
+): { ok: true; spfMailFrom: string } | { ok: false; errorCode: VerifyErrorCode } {
+  const parsed = parseAuthHeaderClauses(value, kind);
+  if (!parsed.ok) return parsed;
+  const { clauses, startIdx, syntaxError } = parsed;
+
+  let matched: { result: string; mailFrom: string } | null = null;
+  for (let i = startIdx; i < clauses.length; i++) {
+    const tokens = tokenizeAuthClause(clauses[i]);
+    if (!tokens || tokens.length === 0) {
+      return { ok: false, errorCode: syntaxError };
+    }
+
+    const first = tokens[0];
+    if (first.kind !== "word" || first.quoted) continue;
+    if (first.value.toLowerCase() !== "spf") continue;
+
+    if (
+      tokens.length < 3 ||
+      tokens[1].kind !== "eq" ||
+      tokens[2].kind !== "word" ||
+      tokens[2].quoted
+    ) {
+      return { ok: false, errorCode: syntaxError };
+    }
+
+    let mailFrom: string | null = null;
+    for (let j = 3; j < tokens.length; j += 3) {
+      const propTok = tokens[j];
+      const eqTok = tokens[j + 1];
+      const valTok = tokens[j + 2];
+      if (
+        !propTok ||
+        !eqTok ||
+        !valTok ||
+        propTok.kind !== "word" ||
+        propTok.quoted ||
+        eqTok.kind !== "eq" ||
+        valTok.kind !== "word" ||
+        valTok.value.length === 0
+      ) {
+        return { ok: false, errorCode: syntaxError };
+      }
+
+      if (propTok.value.toLowerCase() === "smtp.mailfrom") {
+        if (mailFrom !== null) {
+          return { ok: false, errorCode: "spf_mailfrom_mismatch" };
+        }
+        mailFrom = valTok.value.trim().toLowerCase();
+      }
+    }
+
+    // Ignore spf= clauses without smtp.mailfrom (e.g. Cloudflare's smtp.helo= clause).
+    if (mailFrom === null) continue;
+
+    if (matched !== null) {
+      return { ok: false, errorCode: "spf_multiple" };
+    }
+    matched = { result: tokens[2].value.toLowerCase(), mailFrom };
+  }
+
+  if (matched === null) {
+    return { ok: false, errorCode: "spf_missing" };
+  }
+  if (matched.result !== "pass") {
+    return { ok: false, errorCode: "spf_not_pass" };
+  }
+  return { ok: true, spfMailFrom: matched.mailFrom };
+}
+
 function findNonTraceBefore(fields: HeaderField[], limitIdx: number): boolean {
   for (let i = 0; i < limitIdx; i++) {
     if (!TRACE_HEADERS.has(fields[i].name)) return true;
@@ -502,7 +642,7 @@ function findNonTraceBefore(fields: HeaderField[], limitIdx: number): boolean {
  */
 export function verifyHeaders(
   headerBytes: Uint8Array,
-  opts: { envelopeTo: string; allowedSenders: string[] },
+  opts: { envelopeFrom?: string; envelopeTo: string; allowedSenders: string[] },
 ): VerifyHeadersResult {
   const fields = parseAndUnfoldHeaders(headerBytes);
   if (!fields) {
@@ -550,10 +690,96 @@ export function verifyHeaders(
     }
   }
 
-  const arCheck = validateAuthHeader(fields[arIdx].value, "ar");
+  const envelopeTo = opts.envelopeTo.trim().toLowerCase();
+  const isProtonForward =
+    typeof opts.envelopeFrom === "string" &&
+    isProtonForwardEnvelope(opts.envelopeFrom);
+
+  if (isProtonForward) {
+    const normalizedEnvelopeFrom = opts.envelopeFrom!.trim().toLowerCase();
+    const route = routeRecipient(envelopeTo);
+    if (!route.ok || route.collection !== "inbox") {
+      return { ok: false, errorCode: "auto_forward_inbox_only" };
+    }
+
+    const matchedOwner = findMatchingProtonForwardOwner(
+      normalizedEnvelopeFrom,
+      envelopeTo,
+      opts.allowedSenders,
+    );
+    if (!matchedOwner) {
+      return { ok: false, errorCode: "auto_forward_envelope_mismatch" };
+    }
+
+    const arCheck = validateSpfMailFromAuthHeader(fields[arIdx].value, "ar");
+    if (!arCheck.ok) return arCheck;
+    if (arCheck.spfMailFrom !== normalizedEnvelopeFrom) {
+      return { ok: false, errorCode: "spf_mailfrom_mismatch" };
+    }
+
+    const arcCheck = validateSpfMailFromAuthHeader(fields[arcIdx].value, "arc");
+    if (!arcCheck.ok) return arcCheck;
+    if (arcCheck.spfMailFrom !== normalizedEnvelopeFrom) {
+      return { ok: false, errorCode: "spf_mailfrom_mismatch" };
+    }
+
+    // Check only the first X-Pm-Forwarded-From so an external sender cannot DoS via a lower injected header.
+    const xPmFields = fields.filter((f) => f.name === "x-pm-forwarded-from");
+    if (xPmFields.length === 0) {
+      return { ok: false, errorCode: "forwarded_from_mismatch" };
+    }
+    const parsedForwardedFrom = addressParser(xPmFields[0].value);
+    if (
+      parsedForwardedFrom.length !== 1 ||
+      parsedForwardedFrom[0].group !== undefined ||
+      typeof parsedForwardedFrom[0].address !== "string"
+    ) {
+      return { ok: false, errorCode: "forwarded_from_mismatch" };
+    }
+    const forwardedBy = parsedForwardedFrom[0].address.trim().toLowerCase();
+    if (forwardedBy !== matchedOwner) {
+      return { ok: false, errorCode: "forwarded_from_mismatch" };
+    }
+
+    const fromFields = fields.filter((f) => f.name === "from");
+    if (fromFields.length === 0) return { ok: false, errorCode: "missing_from" };
+    if (fromFields.length > 1) return { ok: false, errorCode: "duplicate_from" };
+
+    const parsedFrom = addressParser(fromFields[0].value);
+    if (
+      parsedFrom.length !== 1 ||
+      parsedFrom[0].group !== undefined ||
+      typeof parsedFrom[0].address !== "string"
+    ) {
+      return { ok: false, errorCode: "invalid_from" };
+    }
+    const from = parsedFrom[0].address.trim().toLowerCase();
+    if (!SIMPLE_EMAIL_RE.test(from)) {
+      return { ok: false, errorCode: "invalid_from" };
+    }
+
+    const midFields = fields.filter((f) => f.name === "message-id");
+    if (midFields.length === 0) return { ok: false, errorCode: "missing_message_id" };
+    if (midFields.length > 1) return { ok: false, errorCode: "duplicate_message_id" };
+    const messageId = midFields[0].value.trim();
+    if (messageId.length === 0) {
+      return { ok: false, errorCode: "invalid_message_id" };
+    }
+
+    return {
+      ok: true,
+      mode: "proton_auto_forward",
+      from,
+      to: envelopeTo,
+      messageId,
+      forwardedBy,
+    };
+  }
+
+  const arCheck = validateDmarcAuthHeader(fields[arIdx].value, "ar");
   if (!arCheck.ok) return arCheck;
 
-  const arcCheck = validateAuthHeader(fields[arcIdx].value, "arc");
+  const arcCheck = validateDmarcAuthHeader(fields[arcIdx].value, "arc");
   if (!arcCheck.ok) return arcCheck;
 
   const fromFields = fields.filter((f) => f.name === "from");
@@ -599,7 +825,6 @@ export function verifyHeaders(
   if (toAddresses.length === 0) {
     return { ok: false, errorCode: "invalid_to" };
   }
-  const envelopeTo = opts.envelopeTo.trim().toLowerCase();
   if (!toAddresses.includes(envelopeTo)) {
     return { ok: false, errorCode: "to_mismatch" };
   }
@@ -612,5 +837,5 @@ export function verifyHeaders(
     return { ok: false, errorCode: "invalid_message_id" };
   }
 
-  return { ok: true, from, to: envelopeTo, messageId };
+  return { ok: true, mode: "direct", from, to: envelopeTo, messageId };
 }

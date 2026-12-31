@@ -1016,6 +1016,7 @@ export async function handleEmail(
     latestSizes = { rawSize: message.rawSize, headerBytes: headerBytesLen };
 
     const verified = verifyHeaders(headerResult.headerBytes, {
+      envelopeFrom: message.from,
       envelopeTo: message.to,
       allowedSenders: config.allowedSenders,
     });
@@ -1125,10 +1126,12 @@ export async function handleEmail(
       return;
     }
 
-    const parsedToList = flattenAddresses(email.to);
-    if (!parsedToList.includes(verified.to)) {
-      await rejectPostAuth("to_mismatch", latestSizes, collection);
-      return;
+    if (verified.mode === "direct") {
+      const parsedToList = flattenAddresses(email.to);
+      if (!parsedToList.includes(verified.to)) {
+        await rejectPostAuth("to_mismatch", latestSizes, collection);
+        return;
+      }
     }
 
     const parsedMessageId =
@@ -1138,13 +1141,14 @@ export async function handleEmail(
       return;
     }
 
-    // Unwrap empty-body message/rfc822 forwards (Thunderbird "Forward as Attachment") 1 level deep.
+    // Unwrap empty-body message/rfc822 forwards (Thunderbird "Forward as Attachment") 1 level deep (direct mode only).
     const toMarkdownFn =
       deps?.toMarkdownFn ??
       (env.AI ? createWorkersAiToMarkdown(env.AI) : undefined);
     const sharedDeadlineMs = Date.now() + LIMITS.TO_MARKDOWN_TOTAL_BUDGET_MS;
 
-    const unwrappedParts = extractUnwrappableEmlParts(email);
+    const unwrappedParts =
+      verified.mode === "direct" ? extractUnwrappableEmlParts(email) : null;
     if (unwrappedParts !== null) {
       email.attachments.length = 0;
 
@@ -1263,13 +1267,24 @@ export async function handleEmail(
     // Step 5, 6 & 7: Enforce limits, filter attachments, deduplicate, seal sequentially, and persist.
     const createdAt = Date.now();
     const forwardedFrom = extractForwardedFrom(email.text, email.html);
-    const forwardedDate = extractForwardedDate(email.text, email.html, createdAt);
+    const extractedForwardedDate = extractForwardedDate(
+      email.text,
+      email.html,
+      createdAt,
+    );
+    const isAutoForward = verified.mode === "proton_auto_forward";
+    const fromForStore = isAutoForward
+      ? formatImportFrom(email.from)
+      : verified.from;
+    const forwardedDate = isAutoForward
+      ? (extractedForwardedDate ?? clampEmailDate(email.date, createdAt))
+      : extractedForwardedDate;
 
     const storeResult = await sealAndStoreEmail({
       email,
       collection,
       tags: route.tags,
-      from: verified.from,
+      from: fromForStore,
       to: verified.to,
       messageId: verified.messageId,
       forwardedFrom,

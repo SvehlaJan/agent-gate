@@ -21,6 +21,15 @@ An email is accepted only if the **first** `Authentication-Results` **and** the 
 | Verify Cloudflare's ARC seal cryptographically | Same trade-off as DKIM. Backlog |
 | Quarantine new items until the owner accepts them | Daily friction on inbox; redundant for vault |
 
+## Proton Mail Auto-Forward Extension (`inbox` only)
+
+When `message.from` ends with `@forward.protonmail.ch` (server-side Proton Mail forwarding rules), the original external `From:` is preserved, `To:` stays the owner's mailbox (or list/BCC), and third-party senders without DKIM fail DMARC on relay. Those deliveries therefore use a separate fail-closed check, restricted strictly to `inbox` (`vault` and unknown collections reject pre-auth with `auto_forward_inbox_only`):
+
+- `message.from` must exactly equal `<ownerLocal>=<ownerDomain>+<toLocal>=<toDomain>@forward.protonmail.ch` for an address in `ALLOWED_SENDERS` (binding both owner and exact recipient `message.to`).
+- In Cloudflare's same position-verified `Authentication-Results` and `ARC-Authentication-Results` headers (`mx.cloudflare.net`, only trace fields preceding them), the unique `spf=` clause carrying `smtp.mailfrom` (ignoring Cloudflare's separate `smtp.helo=` clause and unquoting `smtp.mailfrom="..."`) must report `pass` with `smtp.mailfrom === message.from`. `dmarc=pass` and `arc=pass` are intentionally not required on relayed mail (external senders may lack DKIM and upstream ARC chains can already be broken).
+- The **first** `X-Pm-Forwarded-From` header must parse to the matched `ALLOWED_SENDERS` owner (checking only the first prevents DoS via a lower injected header).
+- `From` and `Message-ID` remain single and cross-checked against `postal-mime`; `To` matching and empty-body `message/rfc822` unwrapping stay direct-forward only.
+
 ## Consequences
 
 - Relies on Cloudflare prepending its trace + authentication block ahead of sender headers. If Cloudflare ever changes header order or introduces a new prefix header, ingest **fails closed** (bouncing the owner's forward back to their mailbox) and logs sanitized `headerNames` only (never values) so the change is immediately diagnosable.

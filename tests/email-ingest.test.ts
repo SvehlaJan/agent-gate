@@ -145,6 +145,7 @@ function makeAuthHeaders(opts: {
 }
 
 function makeMockMessage(opts: {
+  from?: string;
   to: string;
   rawBytes?: Uint8Array;
   rawSize?: number;
@@ -168,7 +169,7 @@ function makeMockMessage(opts: {
     });
 
   const message = {
-    from: "owner@example.com",
+    from: opts.from ?? "owner@example.com",
     to: opts.to,
     raw: stream,
     rawSize: opts.rawSize ?? rawBytes.byteLength,
@@ -2488,5 +2489,237 @@ describe("Inbound message/rfc822 unwrapping (Thunderbird forwards)", () => {
     expect(content.html!.startsWith("<html")).toBe(true);
     expect(content.html!).not.toContain("X-Pm-Origin");
     expect(content.html!).toContain("Job alert");
+  });
+});
+
+describe("handleEmail — Proton auto-forward (inbox only)", () => {
+  const OWNER = "owner@example.com";
+
+  async function readAllItems(doStub: DurableObjectStub<GateDO>) {
+    return runInDurableObject(doStub, async (_instance, state) => {
+      const items = state.storage.sql
+        .exec<{
+          id: string;
+          collection: string;
+          tags_json: string;
+          metadata_json: string | null;
+          summary_json: string | null;
+          attachment_count: number;
+        }>("SELECT id, collection, tags_json, metadata_json, summary_json, attachment_count FROM items ORDER BY id ASC")
+        .toArray();
+      const bodies = state.storage.sql
+        .exec<{ item_id: string; body_json: string }>(
+          "SELECT item_id, body_json FROM item_bodies ORDER BY item_id ASC",
+        )
+        .toArray();
+      return { items, bodies };
+    });
+  }
+
+  function buildProtonAutoForwardRaw(opts: {
+    envelopeFrom: string;
+    fromHeader?: string;
+    toHeader?: string;
+    subject?: string;
+    date?: string;
+    messageId?: string;
+    body?: string;
+    contentType?: string;
+    xPmForwardedFrom?: string;
+  }): Uint8Array {
+    const mailFrom = opts.envelopeFrom;
+    const spf = `spf=pass smtp.helo=mail-43164.protonmail.ch; spf=pass smtp.mailfrom="${mailFrom}"; arc=fail smtp.remote-ip=185.70.43.164; dmarc=fail header.from=vendor.example`;
+    const headers = [
+      `ARC-Authentication-Results: i=2; mx.cloudflare.net; ${spf}`,
+      `Authentication-Results: mx.cloudflare.net; ${spf}`,
+      `X-Pm-Forwarded-From: ${opts.xPmForwardedFrom ?? OWNER}`,
+      `From: ${opts.fromHeader ?? "Job Alerts <jobalerts@vendor.example>"}`,
+      `To: ${opts.toHeader ?? OWNER}`,
+      `Message-ID: ${opts.messageId ?? `<af-${++seq}@vendor.example>`}`,
+      `Subject: ${opts.subject ?? "New role match"}`,
+      `Date: ${opts.date ?? "Thu, 31 Dec 2026 08:47:57 +0000"}`,
+      "MIME-Version: 1.0",
+      `Content-Type: ${opts.contentType ?? "text/plain; charset=utf-8"}`,
+    ];
+    return encoder.encode(
+      headers.join("\r\n") + "\r\n\r\n" + (opts.body ?? "Hello from auto-forward\r\n"),
+    );
+  }
+
+  it("ingests auto-forwarded mail into inbox with formatted sender, Date fallback, and Message-ID dedup", async () => {
+    const testEnv = makeTestEnv();
+    const doStub = freshStub("proton-af-inbox");
+    const blobs = new MemoryBlobStore();
+    const to = "inbox+linkedin+jobs@example.com";
+    const envFrom =
+      "owner=example.com+inbox+linkedin+jobs=example.com@forward.protonmail.ch";
+    const raw = buildProtonAutoForwardRaw({
+      envelopeFrom: envFrom,
+      messageId: "<af-dedup-1@vendor.example>",
+    });
+
+    const m1 = makeMockMessage({ from: envFrom, to, rawBytes: raw });
+    await handleEmail(m1.message, testEnv, makeCtx(), { blobStore: blobs, doStub });
+    expect(m1.getRejected()).toBeNull();
+
+    const stored = await readAllItems(doStub);
+    expect(stored.items).toHaveLength(1);
+    expect(stored.items[0].collection).toBe("inbox");
+    expect(JSON.parse(stored.items[0].tags_json)).toEqual(["linkedin", "jobs"]);
+
+    const meta = JSON.parse(stored.items[0].metadata_json!) as ItemMetadata;
+    expect(meta.from).toBe("Job Alerts <jobalerts@vendor.example>");
+    expect(meta.forwarded_from).toBeNull();
+    expect(meta.forwarded_date).toBe("2026-12-31T08:47:57.000Z");
+
+    const inboxKey = await importAesKey(decodeBase64(testEnv.INBOX_KEY), ["decrypt"]);
+    const bodyEnv = JSON.parse(stored.bodies[0].body_json) as SealedBodyEnvelope;
+    const content = JSON.parse(
+      await openInboxBody(inboxKey, stored.items[0].id, bodyEnv),
+    ) as ItemContent;
+    expect(content.headers.from).toBe("Job Alerts <jobalerts@vendor.example>");
+    expect(content.headers.to).toBe(to);
+
+    // Duplicate retry rejects cleanly.
+    const m2 = makeMockMessage({ from: envFrom, to, rawBytes: raw });
+    await handleEmail(m2.message, testEnv, makeCtx(), { blobStore: blobs, doStub });
+    expect(m2.getRejected()).toBe("Message rejected");
+    expect((await readAllItems(doStub)).items).toHaveLength(1);
+  });
+
+  it("rejects Proton auto-forward to vault pre-auth without Telegram alert", async () => {
+    const alerts: string[] = [];
+    const tgFetch: typeof fetch = async (_input, init) => {
+      alerts.push(String(init?.body ?? ""));
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    };
+    const testEnv = makeTestEnv({ NOTIFY_ON_ERRORS: "true" });
+    const doStub = freshStub("proton-af-vault");
+    const blobs = new MemoryBlobStore();
+    const to = "vault+tax@example.com";
+    const envFrom = "owner=example.com+vault+tax=example.com@forward.protonmail.ch";
+    const raw = buildProtonAutoForwardRaw({ envelopeFrom: envFrom });
+
+    const logged: Array<Record<string, unknown>> = [];
+    const logSpy = vi.spyOn(console, "log").mockImplementation((line) => {
+      try {
+        logged.push(JSON.parse(String(line)));
+      } catch {
+        // ignore non-JSON
+      }
+    });
+    try {
+      const m = makeMockMessage({ from: envFrom, to, rawBytes: raw });
+      await handleEmail(m.message, testEnv, makeCtx(), {
+        blobStore: blobs,
+        doStub,
+        fetchFn: tgFetch,
+      });
+      expect(m.getRejected()).toBe("Message rejected");
+    } finally {
+      logSpy.mockRestore();
+    }
+
+    expect((await readAllItems(doStub)).items).toHaveLength(0);
+    expect(alerts).toHaveLength(0);
+    expect(logged.at(-1)?.errorCode).toBe("auto_forward_inbox_only");
+  });
+
+  it("does not unwrap empty-body message/rfc822 attachments on Proton auto-forward", async () => {
+    const testEnv = makeTestEnv();
+    const doStub = freshStub("proton-af-no-unwrap");
+    const blobs = new MemoryBlobStore();
+    const to = "inbox+jobs@example.com";
+    const envFrom = "owner=example.com+inbox+jobs=example.com@forward.protonmail.ch";
+    const spf = `spf=pass smtp.helo=mail.protonmail.ch; spf=pass smtp.mailfrom="${envFrom}"`;
+    const innerEml = [
+      "From: inner@vendor.example",
+      "To: owner@example.com",
+      "Subject: Inner message",
+      "Date: Thu, 31 Dec 2026 08:00:00 +0000",
+      "Message-ID: <inner-af@vendor.example>",
+      "MIME-Version: 1.0",
+      "Content-Type: text/plain; charset=utf-8",
+      "",
+      "Should stay attached.",
+      "",
+    ].join("\r\n");
+
+    const boundary = "af-bnd-1";
+    const raw = encoder.encode(
+      [
+        `ARC-Authentication-Results: i=2; mx.cloudflare.net; ${spf}`,
+        `Authentication-Results: mx.cloudflare.net; ${spf}`,
+        `X-Pm-Forwarded-From: ${OWNER}`,
+        "From: sender@vendor.example",
+        `To: ${OWNER}`,
+        "Message-ID: <outer-af@vendor.example>",
+        "Subject: Forwarded container",
+        "Date: Thu, 31 Dec 2026 08:47:57 +0000",
+        "MIME-Version: 1.0",
+        `Content-Type: multipart/mixed; boundary="${boundary}"`,
+        "",
+        `--${boundary}`,
+        "Content-Type: text/plain; charset=utf-8",
+        "",
+        "",
+        `--${boundary}`,
+        'Content-Type: message/rfc822; name="inner.eml"',
+        'Content-Disposition: attachment; filename="inner.eml"',
+        "",
+        innerEml,
+        `--${boundary}--`,
+        "",
+      ].join("\r\n"),
+    );
+
+    const m = makeMockMessage({ from: envFrom, to, rawBytes: raw });
+    await handleEmail(m.message, testEnv, makeCtx(), { blobStore: blobs, doStub });
+    expect(m.getRejected()).toBeNull();
+
+    const stored = await readAllItems(doStub);
+    expect(stored.items).toHaveLength(1);
+    const meta = JSON.parse(stored.items[0].metadata_json!) as ItemMetadata;
+    expect(meta.subject).toBe("Forwarded container");
+    expect(meta.attachments).toHaveLength(1);
+    expect(meta.attachments[0].content_type).toBe("message/rfc822");
+  });
+
+  it("rejects from_mismatch if postal-mime parsed From differs from verified From", async () => {
+    const testEnv = makeTestEnv();
+    const doStub = freshStub("proton-af-from-mismatch");
+    const blobs = new MemoryBlobStore();
+    const to = "inbox+jobs@example.com";
+    const envFrom = "owner=example.com+inbox+jobs=example.com@forward.protonmail.ch";
+    const raw = buildProtonAutoForwardRaw({
+      envelopeFrom: envFrom,
+      fromHeader: "real@vendor.example",
+    });
+
+    const origParse = PostalMime.parse.bind(PostalMime);
+    const parseSpy = vi.spyOn(PostalMime, "parse").mockImplementation(async (input, options) => {
+      const parsed = await origParse(input, options);
+      parsed.from = { name: "Spoof", address: "spoof@evil.example" };
+      return parsed;
+    });
+    const logged: Array<Record<string, unknown>> = [];
+    const logSpy = vi.spyOn(console, "log").mockImplementation((line) => {
+      try {
+        logged.push(JSON.parse(String(line)));
+      } catch {
+        // ignore non-JSON
+      }
+    });
+    try {
+      const m = makeMockMessage({ from: envFrom, to, rawBytes: raw });
+      await handleEmail(m.message, testEnv, makeCtx(), { blobStore: blobs, doStub });
+      expect(m.getRejected()).toBe("Message rejected");
+    } finally {
+      parseSpy.mockRestore();
+      logSpy.mockRestore();
+    }
+
+    expect((await readAllItems(doStub)).items).toHaveLength(0);
+    expect(logged.at(-1)?.errorCode).toBe("from_mismatch");
   });
 });
