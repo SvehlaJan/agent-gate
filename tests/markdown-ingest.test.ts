@@ -106,9 +106,9 @@ describe("htmlToMarkdown & hasRichHtmlStructure", () => {
         <p>Total: <strong>120 &euro;</strong> &bull; <em>paid</em></p>
         <ul><li>One</li><li>Two</li></ul>
         <p>
-          <a href="https://shop.cz/order?id=42&utm_source=email&fbclid=abc">View order</a>
+          <a href="https://shop.example/order?id=42&utm_source=email&fbclid=abc">View order</a>
           <a href="javascript:alert(1)">Bad link</a>
-          <a href="mailto:help@shop.cz">help@shop.cz</a>
+          <a href="mailto:help@shop.example">help@shop.example</a>
         </p>
         <table><tr><td>
           <table>
@@ -124,13 +124,13 @@ describe("htmlToMarkdown & hasRichHtmlStructure", () => {
     expect(md).toContain("*paid*");
     expect(md).toContain("- One");
     expect(md).toContain("- Two");
-    expect(md).toContain("[View order](https://shop.cz/order?id=42)");
+    expect(md).toContain("[View order](https://shop.example/order?id=42)");
     expect(md).not.toContain("utm_source");
     expect(md).not.toContain("fbclid");
     expect(md).not.toContain("javascript:");
     expect(md).toContain("Bad link");
     expect(md).not.toContain("mailto:");
-    expect(md).toContain("help@shop.cz");
+    expect(md).toContain("help@shop.example");
     expect(md).not.toContain("alert(1)");
     expect(md).not.toContain("Hidden preheader");
     expect(md).toContain("| Item | Price |");
@@ -147,13 +147,13 @@ describe("htmlToMarkdown & hasRichHtmlStructure", () => {
       <a href="${dirtyJobUrl}"><img src="https://cdn.example/icon.png" alt=""></a>
       <a href="${dirtyJobUrl}"><strong>Senior Engineer</strong></a>
       <a href="${dirtyJobUrl}"><table><tr><td><span></span></td></tr></table></a>
-      <p>Acme &middot; Brno (Remote) &bull; 1&zwnj;000\u200B employees</p>
+      <p>Acme &middot; Metro (Remote) &bull; 1&zwnj;000\u200B employees</p>
       <p><a href="${dirtySearchUrl}">View jobs</a></p>
       <p><a href="https://example.com/a?utm_source=x">https://example.com/a?utm_source=x</a></p>
     `;
     const md = htmlToMarkdown(html);
     expect(md).toContain("[**Senior Engineer**](https://www.linkedin.com/comm/jobs/view/4507054171/)");
-    expect(md).toContain("Acme · Brno (Remote) • 1000 employees");
+    expect(md).toContain("Acme · Metro (Remote) • 1000 employees");
     expect(md).not.toContain("&middot;");
     expect(md).not.toContain("&zwnj;");
     expect(md).not.toContain("\u200B");
@@ -171,6 +171,21 @@ describe("htmlToMarkdown & hasRichHtmlStructure", () => {
     expect(hasRichHtmlStructure("<table><tr><td>a</td></tr></table>")).toBe(true);
     expect(hasRichHtmlStructure("<h2>Heading</h2>")).toBe(true);
     expect(hasRichHtmlStructure("<ul><li>item</li></ul>")).toBe(true);
+  });
+
+  it("handles unclosed tags inside hidden blocks and flushes unclosed tables at EOF", () => {
+    expect(
+      htmlToMarkdown('<div style="display:none"><p>Preheader</div><div>Real order #12345</div>'),
+    ).toBe("Real order #12345");
+    expect(
+      htmlToMarkdown('<div style="display:none"><div>inner</div>pre</div><p>Visible</p>'),
+    ).toBe("Visible");
+    expect(
+      htmlToMarkdown('<div style="display:none"></span>pre</div><p>Visible</p>'),
+    ).toBe("Visible");
+    expect(
+      htmlToMarkdown("<table><tr><td>Important invoice 100 EUR</td></tr>"),
+    ).toBe("Important invoice 100 EUR");
   });
 
   it("trims collapsed inter-tag HTML spaces while preserving nested lists and pre blocks", () => {
@@ -293,6 +308,32 @@ describe("stripForwardWrapper & selectEmailBodyMarkdown", () => {
     ].join("\n");
     expect(selectEmailBodyMarkdown(czText, null)).toBe(
       "Vaše faktura je v příloze.",
+    );
+
+    const deText = [
+      "---------- Weitergeleitete Nachricht ---------",
+      "Von: Shop <info@shop.example>",
+      "Datum: Mo., 18. Nov. 2024 um 09:41 MEZ",
+      "Betreff: Rechnung #123",
+      "An: <owner@example.com>",
+      "",
+      "Ihre Rechnung liegt bei.",
+    ].join("\n");
+    expect(selectEmailBodyMarkdown(deText, null)).toBe(
+      "Ihre Rechnung liegt bei.",
+    );
+
+    const frText = [
+      "---------- Message transféré ---------",
+      "De: Boutique <info@boutique.example>",
+      "Envoyé: lundi 18 novembre 2024 à 09:41 CET",
+      "Objet: Facture #123",
+      "À: <owner@example.com>",
+      "",
+      "Veuillez trouver votre facture ci-jointe.",
+    ].join("\n");
+    expect(selectEmailBodyMarkdown(frText, null)).toBe(
+      "Veuillez trouver votre facture ci-jointe.",
     );
   });
 

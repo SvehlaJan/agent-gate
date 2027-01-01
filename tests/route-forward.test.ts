@@ -463,6 +463,18 @@ describe("sanitizeAttachmentFilename", () => {
     expect(clean.endsWith(".pdf")).toBe(true);
   });
 
+  it("folds pan-EU Latin diacritics and non-decomposing letters (ß, ø, ł, æ, œ) to ASCII", () => {
+    expect(sanitizeAttachmentFilename("Rechnung_Müller_Straße.pdf", 0)).toBe(
+      "Rechnung_Muller_Strasse.pdf",
+    );
+    expect(sanitizeAttachmentFilename("Facture_René_Cœur.pdf", 0)).toBe(
+      "Facture_Rene_Coeur.pdf",
+    );
+    expect(sanitizeAttachmentFilename("Faktura_Søren_Łukasz.pdf", 0)).toBe(
+      "Faktura_Soren_Lukasz.pdf",
+    );
+  });
+
   it("caps length at 255 chars and preserves extension", () => {
     const longWithExt = `${"a".repeat(300)}.pdf`;
     const res1 = sanitizeAttachmentFilename(longWithExt, 0);
@@ -495,10 +507,52 @@ describe("sanitizeAttachmentFilename", () => {
   });
 });
 
-describe("extractForwardedDate & Czech forward markers", () => {
+describe("extractForwardedDate & multilingual US/EU forward markers", () => {
   const refNow = Date.UTC(2026, 11, 25, 12, 0, 0);
 
-  it("extracts Czech forward marker, Od:, and Datum:/Odesláno:", () => {
+  it("extracts DE, FR, ES, IT, NL, PL, and CS forward markers, senders, and dates", () => {
+    const deText = [
+      "---------- Weitergeleitete Nachricht ---------",
+      "Von: Shop <info@shop.example>",
+      "Datum: Mo., 18. Nov. 2024 um 09:41 MEZ",
+      "Betreff: Rechnung #123",
+    ].join("\n");
+    expect(extractForwardedFrom(deText, null)).toBe("Shop <info@shop.example>");
+    expect(extractForwardedDate(deText, null, refNow)).toBe(
+      "2024-11-18T08:41:00.000Z",
+    );
+
+    const frText = [
+      "---------- Message transféré ---------",
+      "De: Boutique <info@boutique.example>",
+      "Envoyé: lundi 18 novembre 2024 à 09:41 CET",
+      "Objet: Facture #123",
+    ].join("\n");
+    expect(extractForwardedFrom(frText, null)).toBe("Boutique <info@boutique.example>");
+    expect(extractForwardedDate(frText, null, refNow)).toBe(
+      "2024-11-18T08:41:00.000Z",
+    );
+
+    const esText = [
+      "---------- Mensaje reenviado ---------",
+      "De: Tienda <info@tienda.example>",
+      "Fecha: 18 de noviembre de 2024 a las 09:41 CET",
+    ].join("\n");
+    expect(extractForwardedFrom(esText, null)).toBe("Tienda <info@tienda.example>");
+    expect(extractForwardedDate(esText, null, refNow)).toBe(
+      "2024-11-18T08:41:00.000Z",
+    );
+
+    const plText = [
+      "---------- Przekazywana wiadomość ---------",
+      "Od: Sklep <info@sklep.example>",
+      "Wysłano: 18 listopada 2024 o 09:41 CET",
+    ].join("\n");
+    expect(extractForwardedFrom(plText, null)).toBe("Sklep <info@sklep.example>");
+    expect(extractForwardedDate(plText, null, refNow)).toBe(
+      "2024-11-18T08:41:00.000Z",
+    );
+
     const czText = [
       "---------- Přeposlaná zpráva ---------",
       "Od: Obchod <info@eshop.example>",
@@ -673,7 +727,7 @@ describe("extractForwardedDate & Czech forward markers", () => {
       ),
     ).toBe("2026-12-23T13:30:00.000Z");
 
-    // English AM/PM + numeric/ambiguous timezone abbreviations
+    // English AM/PM + numeric/US/EU timezone abbreviations
     expect(
       extractForwardedDate(
         "Begin forwarded message:\nDate: December 26, 2026 at 10:15:03 PM GMT+1",
@@ -688,7 +742,23 @@ describe("extractForwardedDate & Czech forward markers", () => {
         null,
         appleRefNow,
       ),
-    ).toBe("2026-12-26T22:15:03.000Z");
+    ).toBe("2026-12-27T06:15:03.000Z");
+
+    expect(
+      extractForwardedDate(
+        "Begin forwarded message:\nDate: November 18, 2024 at 9:00 AM EST",
+        null,
+        appleRefNow,
+      ),
+    ).toBe("2024-11-18T14:00:00.000Z");
+
+    expect(
+      extractForwardedDate(
+        "Begin forwarded message:\nDate: July 15, 2025 at 9:00 AM PDT",
+        null,
+        appleRefNow,
+      ),
+    ).toBe("2025-07-15T16:00:00.000Z");
 
     expect(
       extractForwardedDate(

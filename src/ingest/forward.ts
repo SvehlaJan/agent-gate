@@ -10,75 +10,229 @@ const MAX_FORWARDED_DATE_CHARS = 128;
 const MAX_EXTENSION_CHARS = 16;
 
 const FORWARD_MARKER_RE =
-  /(?:forwarded message|original message|přeposlaná zpráva|původní zpráva|začátek přepos[ií]?lané zprávy)/i;
-const FROM_LINE_RE = /^[ \t>]*(?:from|od|odesílatel):[ \t]*(.+)$/im;
-const DATE_LINE_RE = /^[ \t>]*(?:date|sent|datum|odesláno):[ \t]*(.+)$/im;
+  /(?:begin forwarded message|forwarded message|original message|anfang der weitergeleiteten nachricht|weitergeleitete nachricht|ursprüngliche nachricht|début du message réexpédié|message transféré|message d'origine|inicio del mensaje reenviado|mensaje reenviado|mensaje original|inizio messaggio inoltrato|messaggio inoltrato|messaggio originale|begin doorgestuurd bericht|doorgestuurd bericht|oorspronkelijk bericht|początek przekazywanej wiadomości|przekazywana wiadomość|wiadomość przekazana|wiadomość oryginalna|začátek přepos[ií]?lané zprávy|přeposlaná zpráva|původní zpráva|preposlaná správa|pôvodná správa)/i;
+const FROM_LINE_RE =
+  /^[ \t>]*(?:from|von|de|da|van|od|odesílatel):[ \t]*(.+)$/im;
+const DATE_LINE_RE =
+  /^[ \t>]*(?:date|sent|datum|gesendet|envoyé|fecha|enviado|data|inviato|verzonden|wysłano|odesláno|odoslané):[ \t]*(.+)$/im;
 const AMBIGUOUS_SLASH_DATE_RE = /^\d{1,2}\/\d{1,2}\/\d{4}\b/;
 const SPACE_ISO_RE =
   /^(\d{4})-(\d{2})-(\d{2})[ \t]+(\d{1,2}):(\d{2})(?::(\d{2}))?(?:[ \t]*(Z|[+-]\d{2}:?\d{2}))?$/i;
-const EU_NUMERIC_DATE_RE =
-  /^(?:(?:po|út|st|čt|pá|so|ne|mon|tue|wed|thu|fri|sat|sun|monday|tuesday|wednesday|thursday|friday|saturday|sunday|pondělí|úterý|středa|čtvrtek|pátek|sobota|neděle)\.?,?[ \t]+)?(\d{1,2})\.[ \t]*(\d{1,2})\.[ \t]*(\d{4})(?:(?:[ \t]+ve?|,?[ \t]+at|,)?[ \t]+(\d{1,2}):(\d{2})(?::(\d{2}))?)?$/i;
-const CZECH_MONTH_DATE_RE =
-  /^(?:(?:po|út|st|čt|pá|so|ne|pondělí|úterý|středa|čtvrtek|pátek|sobota|neděle)\.?,?[ \t]+)?(\d{1,2})\.[ \t]*([a-záčďéěíňóřšťúůýž]+)[ \t]+(\d{4})(?:(?:[ \t]+ve?|,)?[ \t]+(\d{1,2}):(\d{2})(?::(\d{2}))?)?$/i;
-const EN_MONTH_FIRST_RE =
-  /^(?:on[ \t]+)?(?:(?:mon|tue|wed|thu|fri|sat|sun|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\.?,?[ \t]+)?([a-z]+)[ \t]+(\d{1,2})(?:st|nd|rd|th)?,?[ \t]+(\d{4})(?:(?:,?[ \t]+at|,)?[ \t]+(\d{1,2}):(\d{2})(?::(\d{2}))?(?:[ \t]*(am|pm))?)?$/i;
-const EN_DAY_FIRST_RE =
-  /^(?:on[ \t]+)?(?:(?:mon|tue|wed|thu|fri|sat|sun|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\.?,?[ \t]+)?(\d{1,2})(?:st|nd|rd|th)?[ \t]+([a-z]+),?[ \t]+(\d{4})(?:(?:,?[ \t]+at|,)?[ \t]+(\d{1,2}):(\d{2})(?::(\d{2}))?(?:[ \t]*(am|pm))?)?$/i;
+const WEEKDAY_PREFIX_SRC =
+  "(?:(?:mon|tue|wed|thu|fri|sat|sun|monday|tuesday|wednesday|thursday|friday|saturday|sunday|mo|di|mi|do|fr|sa|so|montag|dienstag|mittwoch|donnerstag|freitag|samstag|sonntag|lun|mar|mer|jeu|ven|sam|dim|lundi|mardi|mercredi|jeudi|vendredi|samedi|dimanche|mié|mie|jue|vie|sáb|sab|dom|lunes|martes|miércoles|miercoles|jueves|viernes|sábado|sabado|domingo|gio|lunedì|lunedi|martedì|martedi|mercoledì|mercoledi|giovedì|giovedi|venerdì|venerdi|domenica|ma|wo|vr|za|zo|maandag|dinsdag|woensdag|donderdag|vrijdag|zaterdag|zondag|pon|wt|śr|sr|czw|pt|sob|nd|niedz|poniedziałek|poniedzialek|wtorek|środa|sroda|czwartek|piątek|piatek|sobota|niedziela|po|út|ut|st|čt|ct|pá|pa|ne|pondělí|pondeli|úterý|utery|středa|streda|čtvrtek|ctvrtek|pátek|patek|neděle|nedele|utorok|streda|štvrtok|stvrtok|piatok|nedeľa|nedela)\\.?,?[ \\t]+)?";
+const TIME_CONNECTOR_SRC =
+  "(?:(?:,?[ \\t]+(?:at|ve?|um|à|a(?:[ \\t]+las)?|alle|om|o|kl\\.?|godz\\.?)|,)?[ \\t]+)";
+const EU_NUMERIC_DATE_RE = new RegExp(
+  `^(?:(?:on|le|el|il|op|dnia)[ \\t]+)?${WEEKDAY_PREFIX_SRC}(\\d{1,2})\\.[ \\t]*(\\d{1,2})\\.[ \\t]*(\\d{4})(?:${TIME_CONNECTOR_SRC}(\\d{1,2}):(\\d{2})(?::(\\d{2}))?)?$`,
+  "i",
+);
+const DAY_FIRST_MONTH_DATE_RE = new RegExp(
+  `^(?:(?:on|le|el|il|op|dnia)[ \\t]+)?${WEEKDAY_PREFIX_SRC}(\\d{1,2})(?:\\.|st|nd|rd|th|er|º|ª)?[ \\t]+(?:(?:de|van)[ \\t]+)?([\\p{L}]+)\\.?,?[ \\t]+(?:de[ \\t]+)?(\\d{4})(?:${TIME_CONNECTOR_SRC}(\\d{1,2}):(\\d{2})(?::(\\d{2}))?(?:[ \\t]*(am|pm))?)?$`,
+  "iu",
+);
+const EN_MONTH_FIRST_RE = new RegExp(
+  `^(?:on[ \\t]+)?${WEEKDAY_PREFIX_SRC}([a-z]+)[ \\t]+(\\d{1,2})(?:st|nd|rd|th)?,?[ \\t]+(\\d{4})(?:${TIME_CONNECTOR_SRC}(\\d{1,2}):(\\d{2})(?::(\\d{2}))?(?:[ \\t]*(am|pm))?)?$`,
+  "i",
+);
 const HTML_ENTITY_RE =
   /&(?:(lt)|(gt)|(amp)|(quot)|(apos)|(nbsp)|#(\d+)|#x([0-9a-f]+));/gi;
 
-const CZECH_MONTHS: Readonly<Record<string, number>> = Object.freeze({
-  ledna: 1,
-  leden: 1,
-  února: 2,
-  únor: 2,
-  března: 3,
-  březen: 3,
-  dubna: 4,
-  duben: 4,
-  května: 5,
-  květen: 5,
-  června: 6,
-  červen: 6,
-  července: 7,
-  červenec: 7,
-  srpna: 8,
-  srpen: 8,
-  září: 9,
-  října: 10,
-  říjen: 10,
-  listopadu: 11,
-  listopad: 11,
-  prosince: 12,
-  prosinec: 12,
-});
-
-const EN_MONTHS: Readonly<Record<string, number>> = Object.freeze({
+// Unified diacritic-folded month lookup covering EN, DE, FR, ES, IT, NL, PL, CS, SK.
+const LOCALIZED_MONTHS: Readonly<Record<string, number>> = Object.freeze({
+  // 1: January
   jan: 1,
   january: 1,
+  januar: 1,
+  januara: 1,
+  janner: 1,
+  janv: 1,
+  janvier: 1,
+  ene: 1,
+  enero: 1,
+  gen: 1,
+  gennaio: 1,
+  januari: 1,
+  sty: 1,
+  styczen: 1,
+  stycznia: 1,
+  led: 1,
+  leden: 1,
+  ledna: 1,
+  // 2: February
   feb: 2,
   february: 2,
+  februar: 2,
+  februara: 2,
+  fev: 2,
+  fevr: 2,
+  fevrier: 2,
+  febrero: 2,
+  febbraio: 2,
+  februari: 2,
+  lut: 2,
+  luty: 2,
+  lutego: 2,
+  uno: 2,
+  unor: 2,
+  unora: 2,
+  // 3: March
   mar: 3,
   march: 3,
+  mrz: 3,
+  marz: 3,
+  mars: 3,
+  marzo: 3,
+  mrt: 3,
+  maart: 3,
+  marzec: 3,
+  marca: 3,
+  marec: 3,
+  bre: 3,
+  brezen: 3,
+  brezna: 3,
+  // 4: April
   apr: 4,
   april: 4,
+  aprila: 4,
+  avr: 4,
+  avril: 4,
+  abr: 4,
+  abril: 4,
+  aprile: 4,
+  kwi: 4,
+  kwiecien: 4,
+  kwietnia: 4,
+  dub: 4,
+  duben: 4,
+  dubna: 4,
+  // 5: May
   may: 5,
+  mai: 5,
+  mayo: 5,
+  mag: 5,
+  maggio: 5,
+  mei: 5,
+  maj: 5,
+  maja: 5,
+  kve: 5,
+  kveten: 5,
+  kvetna: 5,
+  // 6: June
   jun: 6,
   june: 6,
+  juni: 6,
+  juna: 6,
+  juin: 6,
+  junio: 6,
+  giu: 6,
+  giugno: 6,
+  cze: 6,
+  czerwiec: 6,
+  czerwca: 6,
+  cer: 6,
+  cerven: 6,
+  cervna: 6,
+  // 7: July
   jul: 7,
   july: 7,
+  juli: 7,
+  jula: 7,
+  juil: 7,
+  juill: 7,
+  juillet: 7,
+  julio: 7,
+  lug: 7,
+  luglio: 7,
+  lip: 7,
+  lipiec: 7,
+  lipca: 7,
+  cvc: 7,
+  cervenec: 7,
+  cervence: 7,
+  // 8: August
   aug: 8,
   august: 8,
+  augusta: 8,
+  aout: 8,
+  ago: 8,
+  agosto: 8,
+  augustus: 8,
+  sie: 8,
+  sierpien: 8,
+  sierpnia: 8,
+  srp: 8,
+  srpen: 8,
+  srpna: 8,
+  // 9: September
   sep: 9,
   sept: 9,
   september: 9,
+  septembra: 9,
+  septembre: 9,
+  set: 9,
+  sett: 9,
+  septiembre: 9,
+  setiembre: 9,
+  settembre: 9,
+  wrz: 9,
+  wrzesien: 9,
+  wrzesnia: 9,
+  zar: 9,
+  zari: 9,
+  // 10: October
   oct: 10,
   october: 10,
+  okt: 10,
+  oktober: 10,
+  oktobra: 10,
+  octobre: 10,
+  octubre: 10,
+  ott: 10,
+  ottobre: 10,
+  paz: 10,
+  pazdziernik: 10,
+  pazdziernika: 10,
+  rij: 10,
+  rijen: 10,
+  rijna: 10,
+  // 11: November
   nov: 11,
   november: 11,
+  novembra: 11,
+  novembre: 11,
+  noviembre: 11,
+  lis: 11,
+  listopad: 11,
+  listopada: 11,
+  listopadu: 11,
+  // 12: December
   dec: 12,
   december: 12,
+  decembra: 12,
+  dez: 12,
+  dezember: 12,
+  decembre: 12,
+  dic: 12,
+  diciembre: 12,
+  dicembre: 12,
+  gru: 12,
+  grudzien: 12,
+  grudnia: 12,
+  pro: 12,
+  prosinec: 12,
+  prosince: 12,
 });
+
+function lookupLocalizedMonth(rawToken: string): number | undefined {
+  const key = rawToken
+    .toLowerCase()
+    .replace(/\u0142/g, "l")
+    .normalize("NFD")
+    .replace(/\p{M}+/gu, "");
+  return Object.prototype.hasOwnProperty.call(LOCALIZED_MONTHS, key)
+    ? LOCALIZED_MONTHS[key]
+    : undefined;
+}
 
 const INLINE_TEXT_MIMES = new Set([
   "text/calendar",
@@ -324,20 +478,35 @@ function buildValidUtcMs(
 
 const TRAILING_NUMERIC_TZ_RE =
   /[ \t]+(?:(?:GMT|UTC)[ \t]*)?([+-])(\d{1,2})(?::?(\d{2}))?$/i;
-const TRAILING_ABBR_TZ_RE = /[ \t]+(Z|[A-ZČ]{2,5})$/;
+const TRAILING_ABBR_TZ_RE = /[ \t]+(Z|[\p{Lu}]{2,5})$/u;
 const FIXED_TZ_OFFSETS: Readonly<Record<string, number>> = Object.freeze({
   Z: 0,
   UTC: 0,
   GMT: 0,
   UT: 0,
   WET: 0,
-  CET: 60,
-  SEČ: 60,
   WEST: 60,
+  BST: 60,
+  IST: 60,
+  CET: 60,
+  MEZ: 60,
+  SEČ: 60,
   CEST: 120,
+  MESZ: 120,
   SELČ: 120,
   EET: 120,
   EEST: 180,
+  EST: -300,
+  EDT: -240,
+  CST: -360,
+  CDT: -300,
+  MST: -420,
+  MDT: -360,
+  PST: -480,
+  PDT: -420,
+  AKST: -540,
+  AKDT: -480,
+  HST: -600,
 });
 
 function extractTrailingTimezone(input: string): {
@@ -459,28 +628,30 @@ function parseForwardedDateCandidate(rawLine: string): number | null {
     );
   }
 
-  // 3. Czech month name (`18. listopadu 2024 v 9:41 [SEČ|SELČ]`).
-  const czMatch = CZECH_MONTH_DATE_RE.exec(dateBody);
-  if (czMatch) {
-    const day = Number(czMatch[1]);
-    const month = CZECH_MONTHS[czMatch[2].toLowerCase()];
-    const year = Number(czMatch[3]);
+  // 3a. Localized day-first month name (EN/DE/FR/ES/IT/NL/PL/CS/SK).
+  const dfMatch = DAY_FIRST_MONTH_DATE_RE.exec(dateBody);
+  if (dfMatch) {
+    const day = Number(dfMatch[1]);
+    const month = lookupLocalizedMonth(dfMatch[2]);
+    const year = Number(dfMatch[3]);
     if (month !== undefined) {
-      const hasTime = czMatch[4] !== undefined;
-      const hour = hasTime ? Number(czMatch[4]) : 0;
-      const minute = czMatch[5] ? Number(czMatch[5]) : 0;
-      const second = czMatch[6] ? Number(czMatch[6]) : 0;
-      return applyTzOffset(
-        buildValidUtcMs(year, month, day, hour, minute, second),
-        hasTime ? offsetMinutes : null,
-      );
+      const hasTime = dfMatch[4] !== undefined;
+      const hour = hasTime ? to24Hour(Number(dfMatch[4]), dfMatch[7]) : 0;
+      const minute = dfMatch[5] ? Number(dfMatch[5]) : 0;
+      const second = dfMatch[6] ? Number(dfMatch[6]) : 0;
+      if (hour !== null) {
+        return applyTzOffset(
+          buildValidUtcMs(year, month, day, hour, minute, second),
+          hasTime ? offsetMinutes : null,
+        );
+      }
     }
   }
 
-  // 4a. English month-first (`On Monday, November 18th, 2024 at 09:41 AM [TZ]`).
+  // 3b. English month-first (`On Monday, November 18th, 2024 at 09:41 AM [TZ]`).
   const enMf = EN_MONTH_FIRST_RE.exec(dateBody);
   if (enMf) {
-    const month = EN_MONTHS[enMf[1].toLowerCase()];
+    const month = lookupLocalizedMonth(enMf[1]);
     const day = Number(enMf[2]);
     const year = Number(enMf[3]);
     if (month !== undefined) {
@@ -497,27 +668,7 @@ function parseForwardedDateCandidate(rawLine: string): number | null {
     }
   }
 
-  // 4b. English day-first (`18 Nov 2024 at 09:41 [CET]`, `18 November 2024, 9:41 PM [TZ]`).
-  const enDf = EN_DAY_FIRST_RE.exec(dateBody);
-  if (enDf) {
-    const day = Number(enDf[1]);
-    const month = EN_MONTHS[enDf[2].toLowerCase()];
-    const year = Number(enDf[3]);
-    if (month !== undefined) {
-      const hasTime = enDf[4] !== undefined;
-      const hour = hasTime ? to24Hour(Number(enDf[4]), enDf[7]) : 0;
-      const minute = enDf[5] ? Number(enDf[5]) : 0;
-      const second = enDf[6] ? Number(enDf[6]) : 0;
-      if (hour !== null) {
-        return applyTzOffset(
-          buildValidUtcMs(year, month, day, hour, minute, second),
-          hasTime ? offsetMinutes : null,
-        );
-      }
-    }
-  }
-
-  // 5. RFC 2822 fallback (`Mon, 18 Nov 2024 09:41:00 +0100`).
+  // 4. RFC 2822 fallback (`Mon, 18 Nov 2024 09:41:00 +0100`).
   const rfcCandidate = cleaned.replace(/[ \t]*\([^()]*\)[ \t]*$/, "").trim();
   const rfcMatch =
     /^(?:[a-z]{3},[ \t]+)?(\d{1,2})[ \t]+([a-z]{3})[ \t]+(\d{4})[ \t]+(\d{1,2}):(\d{2})(?::(\d{2}))?[ \t]+(?:UTC|GMT|UT|Z|[+-]\d{4})$/i.exec(
@@ -525,7 +676,7 @@ function parseForwardedDateCandidate(rawLine: string): number | null {
     );
   if (rfcMatch) {
     const day = Number(rfcMatch[1]);
-    const month = EN_MONTHS[rfcMatch[2].toLowerCase()];
+    const month = lookupLocalizedMonth(rfcMatch[2]);
     const year = Number(rfcMatch[3]);
     if (month !== undefined && buildValidUtcMs(year, month, day) !== null) {
       const ts = Date.parse(rfcCandidate);
@@ -558,8 +709,9 @@ function findForwardedDateInText(
 
 /**
  * Best-effort extraction of the original email date (`Date:`, `Sent:`, `Datum:`,
- * `Odesláno:`) inside a forwarded header block. Never throws and never rejects
- * ingest on unparseable or out-of-range dates.
+ * `Gesendet:`, `Envoyé:`, `Fecha:`, `Data:`, `Verzonden:`, `Wysłano:`, `Odesláno:`,
+ * etc.) inside a forwarded header block. Never throws and never rejects ingest
+ * on unparseable or out-of-range dates.
  */
 export function extractForwardedDate(
   text: string | null | undefined,
@@ -633,6 +785,21 @@ export function isInlineTextAttachment(att: {
   return false;
 }
 
+const EXTRA_FILENAME_FOLDS: Readonly<Record<string, string>> = Object.freeze({
+  "\u0142": "l", // ł
+  "\u0141": "L", // Ł
+  "\u00df": "ss", // ß
+  "\u1e9e": "SS", // ẞ
+  "\u00f8": "o", // ø
+  "\u00d8": "O", // Ø
+  "\u0111": "d", // đ
+  "\u0110": "D", // Đ
+  "\u00e6": "ae", // æ
+  "\u00c6": "AE", // Æ
+  "\u0153": "oe", // œ
+  "\u0152": "OE", // Œ
+});
+
 /**
  * Produce a safe ASCII basename for `Content-Disposition: attachment; filename="..."`
  * (docs/ARCHITECTURE.md §9).
@@ -647,8 +814,12 @@ export function sanitizeAttachmentFilename(
   const normalized = name.replace(/\\/g, "/");
   const lastSlash = normalized.lastIndexOf("/");
   const base = lastSlash >= 0 ? normalized.slice(lastSlash + 1) : normalized;
+  const foldedBase = base
+    .replace(/[\u0142\u0141\u00df\u1e9e\u00f8\u00d8\u0111\u0110\u00e6\u00c6\u0153\u0152]/g, (ch) => EXTRA_FILENAME_FOLDS[ch] ?? ch)
+    .normalize("NFD")
+    .replace(/\p{M}+/gu, "");
 
-  let cleaned = base
+  let cleaned = foldedBase
     .replace(/[\x00-\x1f\x7f]/g, "")
     .replace(/[^\x20-\x7e]/g, "")
     .replace(/["\\;]/g, "")

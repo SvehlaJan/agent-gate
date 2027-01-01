@@ -5,16 +5,17 @@ import { resolve } from "node:path";
 import test from "node:test";
 import vm from "node:vm";
 import * as workerAnon from "../../src/anonymizer.ts";
+import { ANONYMIZER_JS } from "../../src/assets/anonymizer-js.ts";
+import { APPROVE_JS } from "../../src/assets/approve-js.ts";
+import { CRYPTO_JS } from "../../src/assets/crypto-js.ts";
+import { ITEMS_JS } from "../../src/assets/items-js.ts";
+import { SETUP_JS } from "../../src/assets/setup-js.ts";
 
 const ROOT = resolve(import.meta.dirname, "../..");
 
 function loadBrowserAnonymizer() {
-  const assetTs = readFileSync(resolve(ROOT, "src/assets/anonymizer-js.ts"), "utf8");
-  const match = /export const ANONYMIZER_JS = (".+");\s*$/s.exec(assetTs);
-  assert.ok(match, "Could not extract ANONYMIZER_JS string literal");
-  const scriptSource = JSON.parse(match[1]);
-  const sandbox = { window: {}, TextDecoder, TextEncoder, URL };
-  vm.runInNewContext(scriptSource, sandbox);
+  const sandbox = { window: {}, TextDecoder, TextEncoder, URL, URLSearchParams };
+  vm.runInNewContext(ANONYMIZER_JS, sandbox);
   assert.ok(sandbox.window.AgentGateAnonymizer, "window.AgentGateAnonymizer missing");
   return sandbox.window.AgentGateAnonymizer;
 }
@@ -25,56 +26,78 @@ test("anonymizer browser asset is in sync with src/anonymizer.ts", () => {
   });
 });
 
-test("browser ANONYMIZER_JS matches Worker src/anonymizer.ts across CZ/SK/PL/URL/secret vectors", () => {
+test("browser ANONYMIZER_JS matches Worker src/anonymizer.ts across US/EU/URL/secret vectors", () => {
   const browserAnon = loadBrowserAnonymizer();
 
   const profile = workerAnon.buildEffectiveProfile(
     {
       v: 1,
       owner: {
-        names: ["Jan* Novák*", "Michał Kowalski*"],
+        names: ["René* Lefèvre*", "Søren* Müller*", "Łukasz*"],
         emails: ["me@example.org"],
-        phones: ["+420 777 123 456"],
-        addresses: ["Korunní 42*"],
-        bankAccounts: ["19-2000145399/0800"],
-        custom: [{ label: "ICO", pattern: "12345678" }],
-      },
-      globalRules: {
-        redactAllEmails: true,
-        redactAllPhones: false,
-        redactAllBankAccounts: true,
+        phones: ["+1 555 010 0199", "+49 151 234 56789"],
+        addresses: ["Straße 42*", "Rue Étoile 42*"],
+        bankAccounts: ["DE89 3704 0044 0532 0130 00", "FR76 3000 6000 0112 3456 7890 189"],
+        custom: [{ label: "TAXID", pattern: "12345678" }],
       },
     },
     ["owner@example.com"],
   );
 
   const samples = [
-    "Pro Jana Nováka, Jan\nNovák a Michal Kowalskiego, Korunni 42a.",
-    "Email owner+alza@example.com, me@example.org, vendor@shop.cz, IČO 12345678.",
-    "Phone +420 777-123-456 vs Order 9977712345600, Bank 19-2000145399/0800.",
-    "Link [Track](https://shop.cz/go?e=owner%40example.com&n=Jan+Nov%C3%A1k) and [OK](https://shop.cz/123).",
-    "Sub [S](https://shop.cz/go?email=owner+alza%40example.com) and [P](https://shop.cz/go?phone=+420777123456).",
-    "RČ 953015/1231, bad 950231/1234, slashless 9530151234, JWT eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcDEF123456_xyz.",
-    "PESEL 90051212345 check or 04222912340 and sk_live_1234567890abcdef1234.",
+    "For Rene Lefevre, René\nLefèvre, Soren Muller, Lukasz at Strasse 42a & Rue Etoile 42b.",
+    "File invoice_Muller_2026.pdf and _René Lefèvre_ and NFD Rene\u0301!",
+    "Email owner+shop@example.com, me@example.org, vendor@shop.example, ID 12345678.",
+    "Phone +1 555-010-0199 vs Order 99555010019900, DE +49 151 2345 6789, Bank DE89370400440532013000.",
+    "Link [Track](https://shop.example/go?e=owner%40example.com&n=Ren%C3%A9+Lef%C3%A8vre) and [OK](https://shop.example/123).",
+    "Sub [S](https://shop.example/go?email=owner+shop%40example.com) and [P](https://shop.example/go?phone=+15550100199).",
+    "Encoded mailto:owner%40example.com and tel:%2B15550100199 and plain mailto:owner@example.com.",
+    "Nested https://click.example.com/r?url=https%3A%2F%2Fapp.example.com%2Flogin%3FotpToken%3Dsecret123456789.",
+    "Frag https://app.example.com/cb#access_token=abcdef1234567890 and https://app.example.com/#/cb?id_token=abcdef1234567890.",
+    "JWT eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcDEF123456_xyz and sk_live_1234567890abcdef1234.",
     "OTP [LI](https://www.linkedin.com/comm/jobs/view/4507054171/?otpToken=MGYxZTRkODQyNDU3) vs https://www.linkedin.com/comm/jobs/view/4507054171/.",
   ];
 
   for (const sample of samples) {
-    const wRes = workerAnon.anonymizeText(
-      sample,
-      profile,
-      workerAnon.createAnonymizerContext(),
-      ["ThirdParty*"],
-    );
-    const bRes = browserAnon.anonymizeText(
-      sample,
-      profile,
-      browserAnon.createAnonymizerContext(),
-      ["ThirdParty*"],
-    );
+    const wRes = workerAnon.anonymizeText(sample, profile);
+    const bRes = browserAnon.anonymizeText(sample, profile);
     assert.deepEqual(
       JSON.parse(JSON.stringify({ text: bRes.text, spans: bRes.spans, count: bRes.count })),
       JSON.parse(JSON.stringify({ text: wRes.text, spans: wRes.spans, count: wRes.count })),
     );
+  }
+});
+
+test("all browser JS assets parse cleanly and ITEMS_JS preserves year regex escape", () => {
+  const assets = [
+    ["anonymizer-js.ts", ANONYMIZER_JS],
+    ["approve-js.ts", APPROVE_JS],
+    ["crypto-js.ts", CRYPTO_JS],
+    ["items-js.ts", ITEMS_JS],
+    ["setup-js.ts", SETUP_JS],
+  ];
+  for (const [name, source] of assets) {
+    assert.doesNotThrow(() => new Function(source), `${name} failed to parse`);
+  }
+  assert.ok(
+    ITEMS_JS.includes("/^\\d{4}$/.test(y)"),
+    "ITEMS_JS must contain escaped /^\\d{4}$/.test(y) at runtime",
+  );
+  // Ensure no asset template literal accidentally dropped a regex shorthand backslash.
+  for (const file of [
+    "src/assets/approve-js.ts",
+    "src/assets/crypto-js.ts",
+    "src/assets/items-js.ts",
+    "src/assets/setup-js.ts",
+  ]) {
+    const raw = readFileSync(resolve(ROOT, file), "utf8");
+    const lines = raw.split("\n");
+    for (let i = 0; i < lines.length; i++) {
+      assert.equal(
+        /(?<!\\)\\[dswbDSWB]/.test(lines[i]),
+        false,
+        `${file}:${i + 1} has unescaped regex shorthand in template literal: ${lines[i].trim()}`,
+      );
+    }
   }
 });

@@ -18,9 +18,7 @@ ${stripped}
   window.AgentGateAnonymizer = {
     ANONYMIZER_LIMITS: ANONYMIZER_LIMITS,
     createEmptyProfile: createEmptyProfile,
-    createAnonymizerContext: createAnonymizerContext,
     validateAnonymizerProfile: validateAnonymizerProfile,
-    findShortWildcardStems: findShortWildcardStems,
     buildEffectiveProfile: buildEffectiveProfile,
     anonymizeText: anonymizeText,
   };

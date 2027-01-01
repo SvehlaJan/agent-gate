@@ -1807,13 +1807,13 @@ describe("Inbound message/rfc822 unwrapping (Thunderbird forwards)", () => {
     }>;
   }): string {
     const headers = [
-      `From: ${opts.from ?? '"Alza.cz" <orders@alza.example>'}`,
+      `From: ${opts.from ?? '"Acme Shop" <orders@acme.example>'}`,
       `To: ${opts.to ?? "owner@example.com"}`,
       `Subject: ${opts.subject ?? "Order Confirmation"}`,
       `Date: ${opts.date ?? "Wed, 10 May 2023 09:30:00 +0000"}`,
     ];
     if (opts.messageId !== null) {
-      headers.push(`Message-ID: ${opts.messageId ?? `<inner-${++seq}@alza.example>`}`);
+      headers.push(`Message-ID: ${opts.messageId ?? `<inner-${++seq}@acme.example>`}`);
     }
     if (!opts.attachments || opts.attachments.length === 0) {
       return [
@@ -1986,15 +1986,15 @@ describe("Inbound message/rfc822 unwrapping (Thunderbird forwards)", () => {
     const testEnv = makeTestEnv();
     const doStub = freshStub("tb-unwrap-single");
     const blobs = new MemoryBlobStore();
-    const pdfBytes = encoder.encode("%PDF-1.4\nAlza Receipt\n%%EOF");
+    const pdfBytes = encoder.encode("%PDF-1.4\nAcme Receipt\n%%EOF");
     const inner = buildInnerEml({
-      from: '"Alza.cz" <orders@alza.example>',
+      from: '"Acme Shop" <orders@acme.example>',
       subject: "Order #7788",
       date: "Wed, 10 May 2023 09:30:00 +0000",
-      messageId: "<alza-7788@alza.example>",
+      messageId: "<acme-7788@acme.example>",
       text: "Thank you for your order!",
       attachments: [
-        { filename: "alza-7788.pdf", contentType: "application/pdf", data: pdfBytes },
+        { filename: "acme-7788.pdf", contentType: "application/pdf", data: pdfBytes },
       ],
     });
 
@@ -2015,10 +2015,10 @@ describe("Inbound message/rfc822 unwrapping (Thunderbird forwards)", () => {
     expect(JSON.parse(row.tags_json)).toEqual(["shopping"]);
     expect(row.attachment_count).toBe(1);
     const meta = JSON.parse(row.metadata_json!) as ItemMetadata;
-    expect(meta.from).toBe("Alza.cz <orders@alza.example>");
+    expect(meta.from).toBe("Acme Shop <orders@acme.example>");
     expect(meta.subject).toBe("Order #7788");
     expect(meta.forwarded_date).toBe("2023-05-10T09:30:00.000Z");
-    expect(meta.attachments[0].filename).toBe("alza-7788.pdf");
+    expect(meta.attachments[0].filename).toBe("acme-7788.pdf");
 
     const ciphertext = await blobs.get(`inbox/${row.id}/0`);
     expect(ciphertext).not.toBeNull();
@@ -2036,7 +2036,7 @@ describe("Inbound message/rfc822 unwrapping (Thunderbird forwards)", () => {
     // Content-Disposition: inline on message/rfc822 also unwraps cleanly.
     const innerInline = buildInnerEml({
       subject: "Inline Forwarded",
-      messageId: "<inline-eml@alza.example>",
+      messageId: "<inline-eml@acme.example>",
     });
     const mInline = makeMockMessage({
       to: "inbox+shopping@example.com",

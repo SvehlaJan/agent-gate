@@ -95,7 +95,6 @@ export const ITEMS_JS = `(function () {
 
   var privacyModalScrim = document.getElementById("privacy-modal-scrim");
   var privacyStatus = document.getElementById("privacy-status");
-  var privacyStemWarn = document.getElementById("privacy-stem-warn");
   var privacyNames = document.getElementById("privacy-names");
   var privacyAutoEmails = document.getElementById("privacy-auto-emails");
   var privacyEmails = document.getElementById("privacy-emails");
@@ -104,9 +103,6 @@ export const ITEMS_JS = `(function () {
   var privacyBanks = document.getElementById("privacy-banks");
   var privacyAddCustomBtn = document.getElementById("privacy-add-custom-btn");
   var privacyCustomRows = document.getElementById("privacy-custom-rows");
-  var privacyGlobalEmails = document.getElementById("privacy-global-emails");
-  var privacyGlobalPhones = document.getElementById("privacy-global-phones");
-  var privacyGlobalBanks = document.getElementById("privacy-global-banks");
   var privacyTestInput = document.getElementById("privacy-test-input");
   var privacyTestCount = document.getElementById("privacy-test-count");
   var privacyTestOutput = document.getElementById("privacy-test-output");
@@ -340,9 +336,6 @@ export const ITEMS_JS = `(function () {
     privacyPhones.value = "";
     privacyAddresses.value = "";
     privacyBanks.value = "";
-    privacyGlobalEmails.checked = false;
-    privacyGlobalPhones.checked = false;
-    privacyGlobalBanks.checked = false;
     clearChildren(privacyTestOutput);
     clearChildren(privacyCustomRows);
     clearChildren(privacyAutoEmails);
@@ -394,7 +387,7 @@ export const ITEMS_JS = `(function () {
       var labelInput = document.createElement("input");
       labelInput.type = "text";
       labelInput.className = "rc-input-field rc-mono";
-      labelInput.placeholder = "LABEL (e.g. ICO)";
+      labelInput.placeholder = "LABEL (e.g. TAX_ID)";
       labelInput.value = label || "";
 
       var patternInput = document.createElement("input");
@@ -441,11 +434,6 @@ export const ITEMS_JS = `(function () {
           addresses: parseLines(privacyAddresses.value),
           bankAccounts: parseLines(privacyBanks.value),
           custom: custom
-        },
-        globalRules: {
-          redactAllEmails: Boolean(privacyGlobalEmails.checked),
-          redactAllPhones: Boolean(privacyGlobalPhones.checked),
-          redactAllBankAccounts: Boolean(privacyGlobalBanks.checked)
         }
       };
     }
@@ -484,17 +472,6 @@ export const ITEMS_JS = `(function () {
     function updatePrivacyLivePreview() {
       if (!anonApi) return;
       var draft = collectPrivacyDraft();
-      var shortStems = anonApi.findShortWildcardStems(draft);
-      if (shortStems.length > 0) {
-        setBanner(
-          privacyStemWarn,
-          "Short 3-char wildcard stem(s) may cause false positives: " + shortStems.join(", ") + " (4+ chars recommended).",
-          "banner-warn"
-        );
-      } else {
-        hideBanner(privacyStemWarn);
-      }
-
       var sample = privacyTestInput.value || "";
       if (!sample) {
         privacyTestCount.textContent = "0 matches";
@@ -502,7 +479,7 @@ export const ITEMS_JS = `(function () {
         return;
       }
       var eff = anonApi.buildEffectiveProfile(draft, autoSeededEmails);
-      var res = anonApi.anonymizeText(sample, eff, anonApi.createAnonymizerContext());
+      var res = anonApi.anonymizeText(sample, eff);
       privacyTestCount.textContent = res.count + (res.count === 1 ? " match" : " matches");
       renderMarkedText(privacyTestOutput, sample, res.spans);
     }
@@ -515,9 +492,6 @@ export const ITEMS_JS = `(function () {
       privacyPhones.value = (p.owner.phones || []).join("\\n");
       privacyAddresses.value = (p.owner.addresses || []).join("\\n");
       privacyBanks.value = (p.owner.bankAccounts || []).join("\\n");
-      privacyGlobalEmails.checked = Boolean(p.globalRules && p.globalRules.redactAllEmails);
-      privacyGlobalPhones.checked = Boolean(p.globalRules && p.globalRules.redactAllPhones);
-      privacyGlobalBanks.checked = Boolean(p.globalRules && p.globalRules.redactAllBankAccounts);
       clearChildren(privacyCustomRows);
       (p.owner.custom || []).forEach(function (rule) {
         addCustomRuleRow(rule.label, rule.pattern);
@@ -681,7 +655,7 @@ export const ITEMS_JS = `(function () {
     var years = new Set();
     loadedItems.forEach(function (it) {
       var y = getUtcIsoDate(it).slice(0, 4);
-      if (/^\d{4}$/.test(y)) years.add(y);
+      if (/^\\d{4}$/.test(y)) years.add(y);
     });
     var sorted = [];
     years.forEach(function (y) { sorted.push(y); });
@@ -2558,9 +2532,6 @@ export const ITEMS_JS = `(function () {
     privacyPhones,
     privacyAddresses,
     privacyBanks,
-    privacyGlobalEmails,
-    privacyGlobalPhones,
-    privacyGlobalBanks,
     privacyTestInput
   ].forEach(function (el) {
     el.addEventListener("input", updatePrivacyLivePreview);

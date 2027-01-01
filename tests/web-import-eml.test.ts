@@ -152,13 +152,13 @@ function buildEml(opts: {
   pdfName?: string;
 }): string {
   const headers = [
-    `From: ${opts.from ?? '"Alza.cz" <orders@alza.example>'}`,
+    `From: ${opts.from ?? '"Acme Shop" <orders@acme.example>'}`,
     `To: ${opts.to ?? "owner@example.com"}`,
     `Subject: ${opts.subject ?? "Order Confirmation #42"}`,
     `Date: ${opts.date ?? "Wed, 10 May 2023 09:30:00 +0000"}`,
   ];
   if (opts.messageId !== null) {
-    headers.push(`Message-ID: ${opts.messageId ?? "<order-42@alza.example>"}`);
+    headers.push(`Message-ID: ${opts.messageId ?? "<order-42@acme.example>"}`);
   }
   if (!opts.pdfBytes) {
     return [
@@ -381,17 +381,17 @@ describe("POST /api/import/eml happy path, dedup, dates, logging & UI", () => {
     const blobs = new MemoryBlobStore();
     const pdfBytes = encoder.encode("%PDF-1.4\nSample invoice content\n%%EOF");
     const eml = buildEml({
-      from: '"Alza.cz" <orders@alza.example>',
+      from: '"Acme Shop" <orders@acme.example>',
       subject: "Purchase #9001",
       date: "Wed, 10 May 2023 09:30:00 +0000",
-      messageId: "<alza-9001@alza.example>",
+      messageId: "<acme-9001@acme.example>",
       pdfBytes,
-      pdfName: "alza-9001.pdf",
+      pdfName: "acme-9001.pdf",
     });
 
     const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
     const res = await importRequest({
-      query: "?collection=inbox&tags=Alza,purchases,alza",
+      query: "?collection=inbox&tags=Acme,purchases,acme",
       token,
       body: eml,
       testEnv,
@@ -409,7 +409,7 @@ describe("POST /api/import/eml happy path, dedup, dates, logging & UI", () => {
     };
     expect(created.status).toBe("imported");
     expect(created.collection).toBe("inbox");
-    expect(created.tags).toEqual(["alza", "purchases"]);
+    expect(created.tags).toEqual(["acme", "purchases"]);
     expect(created.attachmentCount).toBe(1);
 
     // Allowlist-only log check: no subject, sender, filename, tags, or body leaked
@@ -423,8 +423,8 @@ describe("POST /api/import/eml happy path, dedup, dates, logging & UI", () => {
     expect(logged.attachmentCount).toBe(1);
     for (const line of logLines) {
       expect(line).not.toContain("Purchase #9001");
-      expect(line).not.toContain("alza.example");
-      expect(line).not.toContain("alza-9001.pdf");
+      expect(line).not.toContain("acme.example");
+      expect(line).not.toContain("acme-9001.pdf");
       expect(line).not.toContain("purchases");
     }
 
@@ -432,7 +432,7 @@ describe("POST /api/import/eml happy path, dedup, dates, logging & UI", () => {
     const list2023 = await mcpCall(
       "inbox_search",
       {
-        tags: ["alza"],
+        tags: ["acme"],
         since: "2023-05-01T00:00:00Z",
         until: "2023-05-31T23:59:59Z",
       },
@@ -440,7 +440,7 @@ describe("POST /api/import/eml happy path, dedup, dates, logging & UI", () => {
     );
     expect(list2023.items).toHaveLength(1);
     expect(list2023.items[0].id).toBe(created.id);
-    expect(list2023.items[0].sender).toBe("Alza.cz <orders@alza.example>");
+    expect(list2023.items[0].sender).toBe("Acme Shop <orders@acme.example>");
     expect(list2023.items[0].date).toBe("2023-05-10T09:30:00.000Z");
 
     // Verify R2 holds ciphertext, not plaintext PDF bytes

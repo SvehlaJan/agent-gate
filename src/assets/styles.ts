@@ -1373,16 +1373,6 @@ select.rc-btn {
   align-items: center;
 }
 
-.rc-pii-toggles {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 12px;
-  padding: 8px 10px;
-  border-radius: 6px;
-  background: var(--shell);
-  border: 1px solid var(--border);
-}
-
 .rc-pii-scratchpad {
   display: flex;
   flex-direction: column;

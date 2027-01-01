@@ -160,7 +160,7 @@ describe("Web /approve UI, API guards, and full Phase 2 E2E flow", () => {
     expect(html).not.toMatch(/<style[\s>]/i);
     expect(html).not.toContain("does-not-exist");
     expect(html).toContain("/assets/anonymizer.js");
-    expect(html).toContain('<textarea id="extra-terms-input"');
+    expect(html).not.toContain('id="extra-terms-input"');
     expect(html).toContain('value="gate" readonly');
     expect(html).toContain('autocomplete="current-password"');
     expect(html).toContain('id="hidden-selected-badge"');

@@ -409,7 +409,7 @@ describe("logEvent", () => {
         headerValues: "dmarc=pass",
         storageSecret: "r2-secret",
         piiProfile: "secret-profile",
-        pattern: "Jan* Novak*",
+        pattern: "Jane* Doe*",
         xGateMeta: "base64-secret-meta",
       },
     );

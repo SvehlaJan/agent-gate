@@ -151,11 +151,6 @@ const APPROVE_PAGE_BODY = `
         <button id="clear-date-filter-btn" type="button" class="rc-btn-xs">Clear date filter / Show all</button>
       </div>
 
-      <div id="extra-terms-bar" class="hidden">
-        <label for="extra-terms-input">Extra terms to redact (this release only, comma or newline separated)</label>
-        <textarea id="extra-terms-input" class="rc-input-field rc-textarea" rows="2" placeholder="Optional third-party names or identifiers"></textarea>
-      </div>
-
       <div id="review-status" class="banner hidden" role="status"></div>
 
       <div id="vault-controls" class="controls">
@@ -242,7 +237,7 @@ const ITEMS_PAGE_BODY = `
     <div id="tag-chips" class="rc-chip-strip" role="group" aria-label="Tags"></div>
 
     <div id="pii-unconfigured-banner" class="rc-pii-banner hidden" role="status">
-      <span>PII profile not set — only your forwarding email, cards, national IDs, and secrets are redacted.</span>
+      <span>PII profile not set — only your forwarding email and secrets are redacted.</span>
       <button id="pii-banner-btn" type="button" class="rc-btn-xs">Configure</button>
     </div>
 
@@ -359,7 +354,7 @@ const ITEMS_PAGE_BODY = `
         </div>
         <div>
           <label for="import-tags-input">Tags for batch (comma-separated, max 5)</label>
-          <input id="import-tags-input" class="rc-input-field" type="text" placeholder="alza, purchases">
+          <input id="import-tags-input" class="rc-input-field" type="text" placeholder="shopping, receipts">
         </div>
         <div id="import-title-wrap" class="hidden">
           <label for="import-title-input">Document title (optional, single document only)</label>
@@ -416,11 +411,10 @@ const ITEMS_PAGE_BODY = `
       </div>
       <div class="rc-modal-body rc-modal-scroll">
         <div id="privacy-status" class="banner hidden" role="status"></div>
-        <div id="privacy-stem-warn" class="banner banner-warn hidden" role="status"></div>
         <div>
           <label for="privacy-names">Names &amp; stems (one per line)</label>
-          <textarea id="privacy-names" class="rc-input-field rc-textarea" rows="3" placeholder="Jan* Novák*"></textarea>
-          <div class="muted">Multi-word stems allowed, e.g. Jan* Novák*. For fleeting vowels, add both Pavel and Pavl*.</div>
+          <textarea id="privacy-names" class="rc-input-field rc-textarea" rows="3" placeholder="Jane* Doe*"></textarea>
+          <div class="muted">Multi-word stems allowed, e.g. Jane* Doe* (add alternate stems on separate lines for inflected forms).</div>
         </div>
         <div>
           <label for="privacy-emails">Emails (one per line)</label>
@@ -430,36 +424,31 @@ const ITEMS_PAGE_BODY = `
         </div>
         <div>
           <label for="privacy-phones">Phones (one per line)</label>
-          <textarea id="privacy-phones" class="rc-input-field rc-textarea" rows="2" placeholder="+420 123 456 789"></textarea>
+          <textarea id="privacy-phones" class="rc-input-field rc-textarea" rows="2" placeholder="+1 555 010 0199"></textarea>
           <div class="muted">Format-agnostic with non-digit boundaries and generic +CC / 00CC prefix matching.</div>
         </div>
         <div>
           <label for="privacy-addresses">Addresses (one per line)</label>
-          <textarea id="privacy-addresses" class="rc-input-field rc-textarea" rows="2" placeholder="Korunní 42*"></textarea>
+          <textarea id="privacy-addresses" class="rc-input-field rc-textarea" rows="2" placeholder="Main Street 42*"></textarea>
         </div>
         <div>
           <label for="privacy-banks">Bank accounts &amp; IBANs (one per line)</label>
-          <textarea id="privacy-banks" class="rc-input-field rc-textarea" rows="2" placeholder="19-2000145399/0800"></textarea>
-          <div class="muted">CZ/SK domestic &harr; IBAN and PL IBAN &harr; 26-digit NRB twins match automatically.</div>
+          <textarea id="privacy-banks" class="rc-input-field rc-textarea" rows="2" placeholder="XX00 1234 5678 9012 3456"></textarea>
+          <div class="muted">Matches ignoring spaces and hyphens — add both domestic account and IBAN if needed.</div>
         </div>
         <div>
           <div class="rc-custom-head">
-            <label>Custom rules (e.g. slashless RČ, personal IČO / DIČ / NIP)</label>
+            <label>Custom rules (e.g. national ID, personal tax ID, account number)</label>
             <button id="privacy-add-custom-btn" type="button" class="rc-btn-xs">+ Add rule</button>
           </div>
           <div id="privacy-custom-rows" class="rc-custom-list"></div>
-        </div>
-        <div class="rc-pii-toggles">
-          <label class="toggle-label"><input id="privacy-global-emails" type="checkbox"> Redact all emails</label>
-          <label class="toggle-label"><input id="privacy-global-phones" type="checkbox"> Redact all phones</label>
-          <label class="toggle-label"><input id="privacy-global-banks" type="checkbox"> Redact all bank accounts / IBANs</label>
         </div>
         <div class="rc-pii-scratchpad">
           <div class="rc-custom-head">
             <label for="privacy-test-input">Test Anonymizer</label>
             <span id="privacy-test-count" class="rc-tag rc-mono">0 matches</span>
           </div>
-          <textarea id="privacy-test-input" class="rc-input-field rc-textarea" rows="3" placeholder="Paste sample text, URLs, card numbers, RČ, or PESEL to preview redactions…"></textarea>
+          <textarea id="privacy-test-input" class="rc-input-field rc-textarea" rows="3" placeholder="Paste sample text, URLs, or secrets to preview redactions…"></textarea>
           <div id="privacy-test-output" class="rc-pii-preview rc-mono"></div>
         </div>
       </div>
@@ -1299,27 +1288,6 @@ export async function handleWebRequest(
           );
         }
 
-        let extraTerms: string[] = [];
-        if (rawObj.extraTerms !== undefined) {
-          if (
-            !Array.isArray(rawObj.extraTerms) ||
-            rawObj.extraTerms.length > 20
-          ) {
-            return jsonErr("extraTerms must be an array of up to 20 strings", traceId, 400);
-          }
-          for (const t of rawObj.extraTerms) {
-            if (typeof t !== "string") {
-              return jsonErr("extraTerms entries must be strings", traceId, 400);
-            }
-            const trimmed = t.trim();
-            if (!trimmed) continue;
-            if (trimmed.length > 128 || /[\x00-\x1f\x7f]/.test(trimmed)) {
-              return jsonErr("Invalid extraTerms entry", traceId, 400);
-            }
-            extraTerms.push(trimmed);
-          }
-        }
-
         const submitted = rawObj.items;
         if (!Array.isArray(submitted) || submitted.length === 0) {
           return jsonErr("Select at least one vault item to approve", traceId, 400);
@@ -1497,7 +1465,6 @@ export async function handleWebRequest(
                     attachments: canonicalAtts,
                   },
                   loadedProfile.effectiveProfile,
-                  extraTerms,
                 );
                 outSender = anon.sender;
                 outSubject = anon.subject;

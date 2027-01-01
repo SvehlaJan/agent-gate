@@ -2,7 +2,6 @@ import {
   type AnonymizerProfileV1,
   anonymizeText,
   buildEffectiveProfile,
-  createAnonymizerContext,
   createEmptyProfile,
   foldSimple,
   foldWithOffsets,
@@ -52,6 +51,14 @@ export async function loadAnonymizerProfile(
     existingInboxKey ?? (await importAesKey(config.inboxKeyBytes, ["decrypt"]));
   const rawJson = await openAnonymizerProfile(key, envelope);
   const parsed: unknown = JSON.parse(rawJson);
+  if (
+    parsed !== null &&
+    typeof parsed === "object" &&
+    !Array.isArray(parsed) &&
+    "globalRules" in parsed
+  ) {
+    delete (parsed as Record<string, unknown>).globalRules;
+  }
   const validated = validateAnonymizerProfile(parsed);
   if (!validated.ok) {
     throw new Error(validated.error);
@@ -115,7 +122,6 @@ export function anonymizeSearchCandidate(
   row: InboxCandidateRow,
   effectiveProfile: AnonymizerProfileV1,
 ): { item: CanonicalItem; redactionCount: number } {
-  const ctx = createAnonymizerContext();
   let redactionCount = 0;
   const kind: ItemKind = row.metadata.kind ?? "email";
   const rawSender = resolveRawSender(
@@ -125,17 +131,17 @@ export function anonymizeSearchCandidate(
 
   let sender: string | null = null;
   if (rawSender !== null) {
-    const res = anonymizeText(rawSender, effectiveProfile, ctx);
+    const res = anonymizeText(rawSender, effectiveProfile);
     sender = res.text;
     redactionCount += res.count;
   }
 
-  const subjRes = anonymizeText(row.metadata.subject ?? "", effectiveProfile, ctx);
+  const subjRes = anonymizeText(row.metadata.subject ?? "", effectiveProfile);
   redactionCount += subjRes.count;
 
   const attachments: CanonicalAttachment[] = (row.metadata.attachments ?? []).map(
     (att) => {
-      const fnRes = anonymizeText(att.filename ?? "", effectiveProfile, ctx);
+      const fnRes = anonymizeText(att.filename ?? "", effectiveProfile);
       redactionCount += fnRes.count;
       const out: CanonicalAttachment = {
         index: att.index,
@@ -175,7 +181,6 @@ export function anonymizeFullItem(
     attachments: CanonicalAttachment[];
   },
   effectiveProfile: AnonymizerProfileV1,
-  extraTerms?: string[],
 ): {
   sender: string | null;
   subject: string;
@@ -183,50 +188,34 @@ export function anonymizeFullItem(
   attachments: CanonicalAttachment[];
   redactionCount: number;
 } {
-  const ctx = createAnonymizerContext();
   let redactionCount = 0;
 
   let sender: string | null = null;
   if (params.sender !== null) {
-    const r = anonymizeText(params.sender, effectiveProfile, ctx, extraTerms);
+    const r = anonymizeText(params.sender, effectiveProfile);
     sender = r.text;
     redactionCount += r.count;
   }
 
-  const subjRes = anonymizeText(
-    params.subject ?? "",
-    effectiveProfile,
-    ctx,
-    extraTerms,
-  );
+  const subjRes = anonymizeText(params.subject ?? "", effectiveProfile);
   redactionCount += subjRes.count;
 
   let markdown: string | null = params.markdown;
   if (markdown !== null) {
-    const mdRes = anonymizeText(markdown, effectiveProfile, ctx, extraTerms);
+    const mdRes = anonymizeText(markdown, effectiveProfile);
     markdown = mdRes.text;
     redactionCount += mdRes.count;
   }
 
   const attachments: CanonicalAttachment[] = params.attachments.map((att) => {
-    const fnRes = anonymizeText(
-      att.filename ?? "",
-      effectiveProfile,
-      ctx,
-      extraTerms,
-    );
+    const fnRes = anonymizeText(att.filename ?? "", effectiveProfile);
     redactionCount += fnRes.count;
     const out: CanonicalAttachment = {
       ...att,
       filename: fnRes.text,
     };
     if (typeof att.markdown === "string") {
-      const attMdRes = anonymizeText(
-        att.markdown,
-        effectiveProfile,
-        ctx,
-        extraTerms,
-      );
+      const attMdRes = anonymizeText(att.markdown, effectiveProfile);
       out.markdown = attMdRes.text;
       redactionCount += attMdRes.count;
     }

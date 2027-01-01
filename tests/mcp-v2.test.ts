@@ -298,8 +298,8 @@ describe("Phase 5C MCP v2 & 2-kind /approve flows", () => {
   it("applies forgiving small-model parsing (string->array, tag normalization, quoted integers)", async () => {
     const id = await seedInboxItem({
       tags: ["shopping"],
-      subject: "Alza Order",
-      markdown: "Thanks for shopping at Alza.",
+      subject: "Acme Order",
+      markdown: "Thanks for shopping at Acme.",
     });
 
     const search = await callMcp("inbox_search", {
@@ -329,16 +329,11 @@ describe("Phase 5C MCP v2 & 2-kind /approve flows", () => {
         bankAccounts: [],
         custom: [],
       },
-      globalRules: {
-        redactAllEmails: false,
-        redactAllPhones: false,
-        redactAllBankAccounts: false,
-      },
     });
 
     const id = await seedInboxItem({
       tags: ["shopping"],
-      forwardedFrom: "Alza.cz <orders@alza.example>",
+      forwardedFrom: "Acme Shop <orders@acme.example>",
       subject: "Objednávka pro Jana Nováka",
       markdown:
         "Vážený zákazníku Jan Novák, sériové číslo vašeho zařízení je SN-99887766. Děkujeme za nákup.",
@@ -351,7 +346,7 @@ describe("Phase 5C MCP v2 & 2-kind /approve flows", () => {
     expect(String(rawNameHit.payload.hint)).toContain("body_query");
 
     // Searching vendor works and returns anonymized subject.
-    const vendorHit = await callMcp("inbox_search", { query: "alza" });
+    const vendorHit = await callMcp("inbox_search", { query: "acme" });
     const vItems = vendorHit.payload.items as Array<{ id: string; subject: string }>;
     expect(vItems).toHaveLength(1);
     expect(vItems[0].subject).toBe("Objednávka pro [OWNER_NAME]");
@@ -561,7 +556,7 @@ describe("Phase 5C MCP v2 & 2-kind /approve flows", () => {
     expect(dl2.status).toBe(404);
   });
 
-  it("enforces ADR-0007 vault Markdown approval: itemKey check, extraTerms, anonymize:false, raw downgrade, and zeroed itemKeyRaw", async () => {
+  it("enforces ADR-0007 vault Markdown approval: itemKey check, anonymize:false, raw downgrade, and zeroed itemKeyRaw", async () => {
     const testEnv = makeEnv();
     const { publicKeyJwk } = await setupVault();
     await setProfile({
@@ -573,11 +568,6 @@ describe("Phase 5C MCP v2 & 2-kind /approve flows", () => {
         addresses: [],
         bankAccounts: [],
         custom: [],
-      },
-      globalRules: {
-        redactAllEmails: false,
-        redactAllPhones: false,
-        redactAllBankAccounts: false,
       },
     });
     const item1 = await seedVaultItem(publicKeyJwk, {
@@ -622,7 +612,7 @@ describe("Phase 5C MCP v2 & 2-kind /approve flows", () => {
     );
     expect(badKeyRes.status).toBe(400);
 
-    // Downgrade raw:true request to Markdown with extraTerms + anonymize:false on item2
+    // Downgrade raw:true request to Markdown with anonymize:false on item2
     const okRes = await worker.fetch(
       new Request(`${PUBLIC_ORIGIN}/api/approve/${requestId}`, {
         method: "POST",
@@ -634,7 +624,6 @@ describe("Phase 5C MCP v2 & 2-kind /approve flows", () => {
         body: JSON.stringify({
           decision: "approve",
           releaseMode: "markdown",
-          extraTerms: ["Petr Svoboda"],
           items: [
             { id: item1.id, itemKey: item1.itemKeyB64Url, anonymize: true },
             { id: item2.id, itemKey: item2.itemKeyB64Url, anonymize: false },
@@ -667,8 +656,7 @@ describe("Phase 5C MCP v2 & 2-kind /approve flows", () => {
     const rel2 = items.find((i) => i.id === item2.id)!;
     expect(rel1.html).toBeUndefined();
     expect(rel1.markdown).toContain("[OWNER_NAME]");
-    expect(rel1.markdown).toContain("[REDACTED_1]");
-    expect(rel1.markdown).not.toContain("Petr Svoboda");
+    expect(rel1.markdown).toContain("Petr Svoboda");
     expect(rel2.markdown).toContain("Jan Novák");
   });
 });

@@ -1,6 +1,6 @@
 import { env, runInDurableObject } from "cloudflare:test";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { signSessionToken } from "../src/crypto";
+import { importAesKey, sealAnonymizerProfile, signSessionToken } from "../src/crypto";
 import type { GateDO } from "../src/gate-do";
 import type { Env } from "../src/types";
 import { handleWebRequest } from "../src/web/routes";
@@ -129,21 +129,16 @@ describe("anonymizer profile API & asset", () => {
 
       // PUT valid profile with distinctive synthetic PII
       const secretName = "Zuzana Testovaci";
-      const secretBank = "19-2000145399/0800";
+      const secretBank = "EX00-1234-5678-9012";
       const payload = {
         v: 1,
         owner: {
           names: [secretName],
           emails: ["Me@Example.org"],
-          phones: ["+420 777 123 456"],
-          addresses: ["Korunní 42"],
+          phones: ["+1 555 010 0199"],
+          addresses: ["Main Street 42"],
           bankAccounts: [secretBank],
-          custom: [{ label: "ico", pattern: "12345678" }],
-        },
-        globalRules: {
-          redactAllEmails: false,
-          redactAllPhones: false,
-          redactAllBankAccounts: false,
+          custom: [{ label: "tax_id", pattern: "12345678" }],
         },
       };
 
@@ -206,13 +201,13 @@ describe("anonymizer profile API & asset", () => {
       expect(savedData.configured).toBe(true);
       expect(savedData.profile.owner.names).toEqual([secretName]);
       expect(savedData.profile.owner.emails).toEqual(["me@example.org"]);
-      expect(savedData.profile.owner.custom).toEqual([{ label: "ICO", pattern: "12345678" }]);
+      expect(savedData.profile.owner.custom).toEqual([{ label: "TAX_ID", pattern: "12345678" }]);
     } finally {
       logSpy.mockRestore();
     }
   });
 
-  it("clears all PII textareas and global toggles on lockAndWipe and logs http.error on corrupt GET profile", async () => {
+  it("clears all PII textareas on lockAndWipe and logs http.error on corrupt GET profile", async () => {
     const assetRes = await callWeb(
       new Request(`${PUBLIC_ORIGIN}/assets/items.js`),
     );
@@ -226,9 +221,6 @@ describe("anonymizer profile API & asset", () => {
       "privacyPhones.value = \"\"",
       "privacyAddresses.value = \"\"",
       "privacyBanks.value = \"\"",
-      "privacyGlobalEmails.checked = false",
-      "privacyGlobalPhones.checked = false",
-      "privacyGlobalBanks.checked = false",
     ]) {
       expect(lockBody).toContain(field);
     }
@@ -255,5 +247,54 @@ describe("anonymizer profile API & asset", () => {
     } finally {
       logSpy.mockRestore();
     }
+  });
+
+  it("strips legacy globalRules when reading previously stored sealed profiles", async () => {
+    const inboxKeyBytes = Uint8Array.from(atob(typedEnv.INBOX_KEY), (c) =>
+      c.charCodeAt(0),
+    );
+    const inboxKey = await importAesKey(inboxKeyBytes, ["encrypt"]);
+    const legacyEnvelope = await sealAnonymizerProfile(
+      inboxKey,
+      JSON.stringify({
+        v: 1,
+        owner: {
+          names: ["Legacy Owner"],
+          emails: [],
+          phones: [],
+          addresses: [],
+          bankAccounts: [],
+          custom: [],
+        },
+        globalRules: {
+          redactAllEmails: true,
+          redactAllPhones: false,
+          redactAllBankAccounts: true,
+        },
+      }),
+    );
+
+    await runInDurableObject(getGateStub(), async (_instance, state) => {
+      state.storage.sql.exec(
+        `INSERT INTO config (key, value) VALUES ('anonymizer_profile_json', ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+        JSON.stringify(legacyEnvelope),
+      );
+    });
+
+    const auth = await makeSessionHeader();
+    const res = await callWeb(
+      new Request(`${PUBLIC_ORIGIN}/api/anonymizer-profile`, {
+        headers: { Authorization: auth },
+      }),
+    );
+    expect(res!.status).toBe(200);
+    const data = (await res!.json()) as {
+      configured: boolean;
+      profile: Record<string, unknown> & { owner: { names: string[] } };
+    };
+    expect(data.configured).toBe(true);
+    expect(data.profile.owner.names).toEqual(["Legacy Owner"]);
+    expect("globalRules" in data.profile).toBe(false);
   });
 });

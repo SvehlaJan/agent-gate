@@ -426,7 +426,7 @@ export function htmlToMarkdown(rawHtml: string): string {
   let inPre = false;
   let blockquoteDepth = 0;
   let skipRawTag: "script" | "style" | "head" | null = null;
-  let hiddenSkipStack: boolean[] = [];
+  const hiddenSkipStack: string[] = [];
   const listStack: Array<{ ordered: boolean; count: number }> = [];
   const tableStack: TableFrame[] = [];
   const linkStack: Array<{ href: string | null; startOffset: number; targetIsTable: boolean }> = [];
@@ -503,6 +503,28 @@ export function htmlToMarkdown(rawHtml: string): string {
     }
   };
 
+  const closeTopTable = (): void => {
+    if (tableStack.length === 0) return;
+    const frame = tableStack.pop()!;
+    finalizeCellIfOpen(frame);
+    if (frame.currentRow && frame.currentRow.length > 0) {
+      frame.rows.push(frame.currentRow);
+    }
+    const rendered = isLeafUniformTable(frame)
+      ? renderGfmTable(frame.rows)
+      : renderFlattenedTable(frame.rows);
+    const combined = frame.buffer.trim()
+      ? `${rendered.trim()}\n\n${frame.buffer.trim()}\n`
+      : rendered;
+    if (tableStack.length > 0) {
+      const parent = tableStack[tableStack.length - 1];
+      if (!parent.currentRow) parent.currentRow = [];
+      parent.currentRow.push(combined.trim());
+    } else {
+      appendText(combined);
+    }
+  };
+
   let i = 0;
   const len = html.length;
   while (i < len) {
@@ -572,9 +594,12 @@ export function htmlToMarkdown(rawHtml: string): string {
     // Handle hidden element subtrees
     if (hiddenSkipStack.length > 0) {
       if (isClosing) {
-        hiddenSkipStack.pop();
+        const matchIdx = hiddenSkipStack.lastIndexOf(tag);
+        if (matchIdx !== -1) {
+          hiddenSkipStack.length = matchIdx;
+        }
       } else if (!VOID_TAGS.has(tag) && !selfClosing) {
-        hiddenSkipStack.push(true);
+        hiddenSkipStack.push(tag);
       }
       continue;
     }
@@ -586,7 +611,7 @@ export function htmlToMarkdown(rawHtml: string): string {
         (attrs.style !== undefined && HIDDEN_STYLE_RE.test(attrs.style));
       if (isHidden) {
         if (!VOID_TAGS.has(tag) && !selfClosing) {
-          hiddenSkipStack.push(true);
+          hiddenSkipStack.push(tag);
         }
         continue;
       }
@@ -624,25 +649,8 @@ export function htmlToMarkdown(rawHtml: string): string {
           cellStartOffset: null,
           buffer: "",
         });
-      } else if (tableStack.length > 0) {
-        const frame = tableStack.pop()!;
-        finalizeCellIfOpen(frame);
-        if (frame.currentRow && frame.currentRow.length > 0) {
-          frame.rows.push(frame.currentRow);
-        }
-        const rendered = isLeafUniformTable(frame)
-          ? renderGfmTable(frame.rows)
-          : renderFlattenedTable(frame.rows);
-        const combined = frame.buffer.trim()
-          ? `${rendered.trim()}\n\n${frame.buffer.trim()}\n`
-          : rendered;
-        if (tableStack.length > 0) {
-          const parent = tableStack[tableStack.length - 1];
-          if (!parent.currentRow) parent.currentRow = [];
-          parent.currentRow.push(combined.trim());
-        } else {
-          appendText(combined);
-        }
+      } else {
+        closeTopTable();
       }
       continue;
     }
@@ -792,6 +800,10 @@ export function htmlToMarkdown(rawHtml: string): string {
     }
   }
 
+  while (tableStack.length > 0) {
+    closeTopTable();
+  }
+
   return out
     .replace(/\r\n?/g, "\n")
     .split("\n")
@@ -823,9 +835,9 @@ function normalizePlainText(raw: string | null | undefined): string | null {
 const FORWARD_MARKER_SCAN_CHARS = 2048;
 const MAX_FORWARD_HEADER_LINES = 20;
 const FULL_LINE_FORWARD_MARKER_RE =
-  /^[-_=*\s]*(?:begin\s+forwarded\s+message|forwarded\s+message|original\s+message|začátek\s+přepos[ií]?lané\s+zprávy|přeposlaná\s+zpráva|původní\s+zpráva)[-_=*:\s]*$/i;
+  /^[-_=*\s]*(?:begin\s+forwarded\s+message|forwarded\s+message|original\s+message|anfang\s+der\s+weitergeleiteten\s+nachricht|weitergeleitete\s+nachricht|ursprüngliche\s+nachricht|début\s+du\s+message\s+réexpédié|message\s+transféré|message\s+d'origine|inicio\s+del\s+mensaje\s+reenviado|mensaje\s+reenviado|mensaje\s+original|inizio\s+messaggio\s+inoltrato|messaggio\s+inoltrato|messaggio\s+originale|begin\s+doorgestuurd\s+bericht|doorgestuurd\s+bericht|oorspronkelijk\s+bericht|początek\s+przekazywanej\s+wiadomości|przekazywana\s+wiadomość|wiadomość\s+przekazana|wiadomość\s+oryginalna|začátek\s+přepos[ií]?lané\s+zprávy|přeposlaná\s+zpráva|původní\s+zpráva|preposlaná\s+správa|pôvodná\s+správa)[-_=*:\s]*$/i;
 const FORWARD_HEADER_KEY_RE =
-  /^(?:from|od|odesílatel|date|sent|datum|odesláno|subject|předmět|to|komu|pro|příjemce|cc|kopie|bcc|skrytá\s+kopie|reply-to|odpovědět)\s*:/i;
+  /^(?:from|von|de|da|van|od|odesílatel|date|sent|datum|gesendet|envoyé|fecha|enviado|data|inviato|verzonden|wysłano|odesláno|odoslané|subject|betreff|objet|asunto|oggetto|onderwerp|temat|předmět|predmet|to|an|à|para|a|aan|do|komu|pro|příjemce|cc|kopie|dw|bcc|cco|udw|skrytá\s+kopie|reply-to|antwort\s+an|répondre\s+à|responder\s+a|rispondi\s+a|antwoord\s+aan|odpowiedz\s+do|odpovědět)\s*:/i;
 
 function stripLeadingQuotes(line: string): { depth: number; rest: string } {
   let pos = 0;
@@ -906,9 +918,10 @@ function normalizeSectionLines(lines: string[]): string {
 }
 
 /**
- * Strips the outermost inline forwarding header block (EN/CZ markers & headers,
- * including Thunderbird's 2-column header table) and unwraps uniform forward
- * quoting and leading indentation while preserving any owner note above it.
+ * Strips the outermost inline forwarding header block (multilingual US/EU
+ * markers & headers, including Thunderbird's 2-column header table) and
+ * unwraps uniform forward quoting and leading indentation while preserving any
+ * owner note above it.
  */
 export function stripForwardWrapper(md: string): string {
   if (!md) return "";

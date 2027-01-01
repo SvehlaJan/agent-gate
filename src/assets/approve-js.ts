@@ -25,8 +25,6 @@ export const APPROVE_JS = `(function () {
   var dateRangePill = document.getElementById("date-range-pill");
   var dateRangeNote = document.getElementById("date-range-note");
   var clearDateFilterBtn = document.getElementById("clear-date-filter-btn");
-  var extraTermsBar = document.getElementById("extra-terms-bar");
-  var extraTermsInput = document.getElementById("extra-terms-input");
   var vaultControls = document.getElementById("vault-controls");
   var reviewStatus = document.getElementById("review-status");
   var searchInput = document.getElementById("search-input");
@@ -82,7 +80,6 @@ export const APPROVE_JS = `(function () {
     reqHeading.textContent = "";
     reqTags.textContent = "";
     reqReason.textContent = "";
-    extraTermsInput.value = "";
     itemKeys.forEach(function (buf) {
       if (buf && typeof buf.fill === "function") buf.fill(0);
     });
@@ -122,16 +119,6 @@ export const APPROVE_JS = `(function () {
     if (n < 1024) return n + " B";
     if (n < 1048576) return (n / 1024).toFixed(1) + " KB";
     return (n / 1048576).toFixed(2) + " MB";
-  }
-
-  function parseExtraTerms() {
-    var raw = (extraTermsInput.value || "").trim();
-    if (!raw) return [];
-    return raw
-      .split(/[\\n,]+/)
-      .map(function (s) { return s.trim(); })
-      .filter(Boolean)
-      .slice(0, 20);
   }
 
   function matchesRequestTags(tags) {
@@ -229,13 +216,13 @@ export const APPROVE_JS = `(function () {
     denyBtn.disabled = submitting;
   }
 
-  function appendHighlightedText(parent, rawText, profile, ctx, extraTerms) {
+  function appendHighlightedText(parent, rawText, profile) {
     if (!rawText) return 0;
     if (!anonymizerApi || !profile) {
       parent.appendChild(document.createTextNode(rawText));
       return 0;
     }
-    var result = anonymizerApi.anonymizeText(rawText, profile, ctx, extraTerms);
+    var result = anonymizerApi.anonymizeText(rawText, profile);
     var spans = result.spans || [];
     if (spans.length === 0) {
       parent.appendChild(document.createTextNode(rawText));
@@ -265,8 +252,6 @@ export const APPROVE_JS = `(function () {
     var data = item.previewData;
     var shouldAnonymize =
       releaseMode === "markdown" && !unanonymizedIds.has(item.id);
-    var ctx = anonymizerApi ? anonymizerApi.createAnonymizerContext() : null;
-    var extraTerms = shouldAnonymize ? parseExtraTerms() : [];
 
     var headerRow = document.createElement("div");
     headerRow.className = "muted";
@@ -287,9 +272,7 @@ export const APPROVE_JS = `(function () {
       appendHighlightedText(
         textNode,
         data.text || "(Empty message body)",
-        effectiveProfile,
-        ctx,
-        extraTerms
+        effectiveProfile
       );
     } else {
       textNode.textContent = data.text || "(Empty message body)";
@@ -524,8 +507,6 @@ export const APPROVE_JS = `(function () {
       dateRangeBar.classList.add("hidden");
     }
 
-    extraTermsBar.classList.toggle("hidden", releaseMode !== "markdown");
-
     var visible = getFilteredItems();
 
     if (visible.length === 0) {
@@ -705,7 +686,6 @@ export const APPROVE_JS = `(function () {
       inboxRawWarn.classList.remove("hidden");
       rawModePanel.classList.add("hidden");
       dateRangeBar.classList.add("hidden");
-      extraTermsBar.classList.add("hidden");
       vaultControls.classList.add("hidden");
       loadedItems = Array.isArray(data.items) ? data.items : [];
       nextBefore = null;
@@ -818,10 +798,6 @@ export const APPROVE_JS = `(function () {
       } else {
         if (!privateKey || selectedIds.size === 0) return;
         body.releaseMode = releaseMode;
-        if (releaseMode === "markdown") {
-          var terms = parseExtraTerms();
-          if (terms.length > 0) body.extraTerms = terms;
-        }
         var list = [];
         selectedIds.forEach(function (id) {
           var keyRaw = itemKeys.get(id);
@@ -957,7 +933,6 @@ export const APPROVE_JS = `(function () {
 
   function onReleaseModeChange() {
     releaseMode = modeRawRadio.checked ? "raw" : "markdown";
-    extraTermsBar.classList.toggle("hidden", releaseMode !== "markdown");
     renderVaultItems();
   }
 
@@ -967,7 +942,6 @@ export const APPROVE_JS = `(function () {
     dateFilterActive = false;
     renderVaultItems();
   });
-  extraTermsInput.addEventListener("input", refreshOpenPreviews);
   searchInput.addEventListener("input", renderItems);
   showAllToggle.addEventListener("change", function () {
     showingAll = showAllToggle.checked;

@@ -1,8 +1,6 @@
 import type { GateDO } from "./gate-do";
 
 export type {
-  AnonymizerContext,
-  AnonymizerGlobalRules,
   AnonymizerOwnerConfig,
   AnonymizerProfileV1,
   AnonymizeResult,
